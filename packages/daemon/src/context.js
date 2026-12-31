@@ -161,6 +161,10 @@ export function resolveWorkspacePath(root, file) {
       }
       // ENOTDIR：路径中间某一层是普通文件；其余错误码（EACCES 等）同样无法证明安全
       if (code === 'ENOTDIR') return reject(PATH_REJECT.NOT_A_DIRECTORY);
+      // ELOOP：POSIX 上「循环符号链接」在 lstat 阶段就会返回 ELOOP（Windows 上通常表现为 ENOENT，
+      // 由下面的 realpath 分支归为 SYMLINK_LOOP）。同一类事实必须归到同一类原因，
+      // 否则 Linux 会把循环链接报成 unresolvable，调用方无法区分「循环」与「读不了」。
+      if (code === 'ELOOP') return reject(PATH_REJECT.SYMLINK_LOOP);
       return reject(PATH_REJECT.UNRESOLVABLE, { error: code || null });
     }
   }
