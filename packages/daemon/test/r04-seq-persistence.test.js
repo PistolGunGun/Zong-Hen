@@ -12,7 +12,7 @@ import path from 'node:path';
 
 import { DEFAULT_RULES_PATH, ENGINE_STATUS, FINDING_STATUS, contentHash } from '../../core/protocol.js';
 import { createReviewer } from '../src/reviewer.js';
-import { Store } from '../src/store.js';
+import { STORE_READ_STATE, STORE_STATE, Store, StoreUnavailableError } from '../src/store.js';
 
 function mkTmp(tag) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `zonghen-r04-${tag}-`));
@@ -138,6 +138,11 @@ test('R04 空 Store 从 1 开始；缺失 seq 与损坏记录不阻断启动', (
       JSON.stringify({ id: 'f3', message: '负数序号', lastSeenSeq: -5, file: 'src/d.js', line: 3 }) + '\n',
       'utf8',
     );
+    fs.appendFileSync(
+      path.join(config.dataDir, 'findings.jsonl'),
+      JSON.stringify({ id: 'f4', message: '历史最大序号', lastSeenSeq: 420, file: 'src/d.js', line: 4 }) + '\n',
+      'utf8',
+    );
     fs.appendFileSync(path.join(config.dataDir, 'changes.jsonl'), 'broken-line\n', 'utf8');
     fs.appendFileSync(
       path.join(config.dataDir, 'changes.jsonl'),
@@ -146,9 +151,37 @@ test('R04 空 Store 从 1 开始；缺失 seq 与损坏记录不阻断启动', (
     );
 
     const reopened = new Store(config.dataDir);
-    const seq = reopened.nextSeq();
-    assert.ok(Number.isFinite(seq) && seq > 0, '脏数据下序号仍必须是正数');
-    assert.equal(reopened.listFindings({ file: 'src/d.js', limit: 10 }).length, 3, '损坏行不得影响可解析的历史 Finding');
+    // R33-NEW-4：数据已判定 INVALID_DATA，历史最大序号无法可靠得知，
+    // 此时 nextSeq() 必须失败关闭。旧断言 `seq > 0` 恰恰证明的是
+    // 「数据已损坏，序号还能随便发」——那是把不可信数据当成可信的帮凶。
+    assert.throws(() => reopened.nextSeq(), StoreUnavailableError, 'INVALID_DATA 下不得分配审查序号');
+    // 拒绝必须无副作用：内存序号仍停在从历史恢复出的真实最大值（本用例为 420）
+    assert.equal(reopened._seq, 420, '被拒绝的 nextSeq 不得推进内存序号');
+    // 诊断入口必须始终可用，并显式说明降级原因
+    const diag = reopened.readDiagnostics();
+    assert.equal(diag.findings, STORE_READ_STATE.INVALID_DATA);
+    assert.equal(diag.changes, STORE_READ_STATE.INVALID_DATA);
+    assert.equal(diag.storeState, STORE_STATE.DEGRADED_INVALID_DATA);
+    assert.equal(diag.writable, false, '降级 Store 必须显式标注不可写');
+    assert.equal(diag.indexed.findings, 4, '损坏行不得影响可解析的历史 Finding 的保留');
+    assert.throws(() => reopened.listFindings({ file: 'src/d.js', limit: 10 }), StoreUnavailableError);
+
+    // 修复数据后重新初始化：序号必须从真实历史最大值继续递增，而不是从 1 重来
+    const repairedFindings = [
+      JSON.stringify({ id: 'f1', message: '无序号历史问题', file: 'src/d.js', line: 1 }),
+      JSON.stringify({ id: 'f2', message: '脏序号', lastSeenSeq: 'abc', file: 'src/d.js', line: 2 }),
+      JSON.stringify({ id: 'f3', message: '负数序号', lastSeenSeq: -5, file: 'src/d.js', line: 3 }),
+      JSON.stringify({ id: 'f4', message: '历史最大序号', lastSeenSeq: 420, file: 'src/d.js', line: 4 }),
+    ].join('\n');
+    fs.writeFileSync(path.join(config.dataDir, 'findings.jsonl'), `${repairedFindings}\n`, 'utf8');
+    fs.writeFileSync(
+      path.join(config.dataDir, 'changes.jsonl'),
+      `${JSON.stringify({ id: 'c-null', file: 'src/d.js', seq: null })}\n`,
+      'utf8',
+    );
+    const repaired = new Store(config.dataDir);
+    assert.equal(repaired.readDiagnostics().storeState, STORE_STATE.READY);
+    assert.equal(repaired.nextSeq(), 421, '修复后序号必须从真实历史最大值 420 继续递增');
   } finally {
     rmTmp(ws);
   }

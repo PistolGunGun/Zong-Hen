@@ -16,7 +16,7 @@ import path from 'node:path';
 import http from 'node:http';
 
 import { addedLinesOf, runHeuristics, runLlmReview, runStatic } from '../src/checkers.js';
-import { Store } from '../src/store.js';
+import { STORE_READ_STATE, Store, StoreUnavailableError } from '../src/store.js';
 import { FINDING_STATUS, findingFingerprint, severityRank } from '../../core/protocol.js';
 
 /** Windows 上 shell 拼接命令，含空格的可执行路径必须自带引号 */
@@ -659,7 +659,7 @@ test('Store.upsertFindings：同指纹合并、跨行簇新建、用户已处理
   }
 });
 
-test('Store：重放 JSONL 时按指纹续接，损坏行不影响启动', () => {
+test('Store：重放 JSONL 时按指纹续接，损坏行标记为数据不完整而非静默丢弃', () => {
   const dir = mkTmp('zonghen-store-');
   try {
     const finding = {
@@ -674,11 +674,24 @@ test('Store：重放 JSONL 时按指纹续接，损坏行不影响启动', () =>
     };
     fs.writeFileSync(path.join(dir, 'findings.jsonl'), `${JSON.stringify(finding)}\n{ 坏行不是 JSON\n`, 'utf8');
 
+    // R33：损坏行不得阻断启动，但也不能被当成「这条记录不存在」悄悄跳过
     const store = new Store(dir);
-    assert.equal(store.listFindings().length, 1);
-    assert.equal(store.listFindings()[0].id, 'f_1');
+    const diag = store.readDiagnostics();
+    assert.equal(diag.findings, STORE_READ_STATE.INVALID_DATA, '损坏行必须显式标记数据不完整');
+    assert.equal(diag.errors.length, 1);
+    assert.equal(diag.errors[0].line, 2, '必须记录损坏行位置');
+    assert.equal(diag.indexed.findings, 1, '合法记录仍保留在内存索引中供诊断');
+    assert.throws(() => store.listFindings(), StoreUnavailableError, '数据不完整时查询必须失败关闭，不能返回 []');
 
-    const res = store.upsertFindings([{ ...finding }]);
+    // R33-NEW-1：数据不完整时写入同样必须失败关闭。
+    // 「按指纹续接」依赖完整索引，索引缺了什么并不知道，此时续接判断本身不可信。
+    assert.throws(() => store.upsertFindings([{ ...finding }]), StoreUnavailableError, '数据不完整时写入必须拒绝');
+
+    // 修复数据（去掉损坏行）后重新初始化：指纹续接的原有行为必须保持不变
+    fs.writeFileSync(path.join(dir, 'findings.jsonl'), `${JSON.stringify(finding)}\n`, 'utf8');
+    const repaired = new Store(dir);
+    assert.equal(repaired.readDiagnostics().findings, STORE_READ_STATE.READABLE);
+    const res = repaired.upsertFindings([{ ...finding }]);
     assert.equal(res.created.length, 0);
     assert.equal(res.updated.length, 1);
     assert.equal(res.updated[0].id, 'f_1');

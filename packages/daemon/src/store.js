@@ -134,6 +134,178 @@ function seqOf(value) {
  * 极简持久化：append-only JSONL + 内存索引。
  * 不引入数据库依赖，方便随项目一起拷走。
  */
+/**
+ * Store 读取状态（R33）。
+ *
+ * 旧实现 _readLines() 是 `try { ... } catch { return [] }`：任何异常都退化成空数组，
+ * 于是「文件读不到」「权限不足」「磁盘 I/O 失败」和「文件里确实没有数据」在调用方看来完全一致。
+ * Finding 索引静默变空 → 门禁查不到阻塞项 → 判定 pass：把读失败伪装成「没有问题」，
+ * 比漏报更危险。因此读取结果必须显式带状态，不允许用空数组承载未知。
+ */
+export const STORE_READ_STATE = Object.freeze({
+  MISSING: 'missing',
+  READABLE: 'readable',
+  READ_FAILED: 'read_failed',
+  INVALID_DATA: 'invalid_data',
+});
+
+/** 不可信读取状态：既不能当空库，也不能当完整库 */
+const UNTRUSTED_READ_STATES = new Set([STORE_READ_STATE.READ_FAILED, STORE_READ_STATE.INVALID_DATA]);
+
+/**
+ * Store 可用性（R33-NEW-1）。
+ *
+ * 只有两个数据文件都可信时才可能是 READY。区分两种降级原因不是为了好看：
+ * - DEGRADED_READ_FAILED：文件读不到，历史里到底有什么完全未知，任何写入都可能覆盖或
+ *   基于不完整的历史分配序号；
+ * - DEGRADED_INVALID_DATA：文件读到但有损坏行或非法记录结构，历史里已知存在不可解析部分，
+ *   此时内存索引一定不完整，序号与去重判断同样不可信。
+ * 两种都必须让写入与序号分配失败关闭，区别只在排查方向。
+ */
+export const STORE_STATE = Object.freeze({
+  READY: 'ready',
+  DEGRADED_READ_FAILED: 'degraded_read_failed',
+  DEGRADED_INVALID_DATA: 'degraded_invalid_data',
+});
+
+/** 记录级异常类型：区分「连 JSON 都不成立」和「JSON 成立但记录结构非法」 */
+export const STORE_RECORD_ERROR = Object.freeze({
+  INVALID_JSON: 'invalid_json',
+  INVALID_RECORD: 'invalid_record',
+});
+
+/** 普通记录：排除 null、数组、字符串、数字等「JSON 合法但不是对象」的形态 */
+function isPlainRecord(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * 诊断用的错误摘要。
+ *
+ * 诊断要能定位故障（错误码 + 可读原因），但不该把用户的绝对路径带进接口响应。
+ * 这里只保留错误语义，把绝对路径统一换成占位符，并截断过长内容。
+ */
+function sanitizeErrorMessage(message) {
+  let text = String(message ?? '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!text) return '';
+  text = text.replace(/[A-Za-z]:[\\/][^\s'"]*/g, '<path>'); // C:\... / C:/...
+  text = text.replace(/\\\\[^\s'"]+/g, '<path>'); // UNC \\server\share
+  text = text.replace(/(?<![\w.:])\/(?:[^\s'"/]+\/)+[^\s'"]*/g, '<path>'); // POSIX 多级绝对路径
+  return text.length > 200 ? `${text.slice(0, 200)}…` : text;
+}
+
+/**
+ * Finding 记录结构校验（R33-NEW-2）。
+ *
+ * JSON.parse 成功只说明这一行是合法 JSON，`null`、`[...]`、`{"message":"missing id"}`、
+ * `{"id":123}` 同样能解析。旧实现 `if (!f || !f.id) continue` 把这些记录静默跳过，
+ * 结果就是「文件里有东西，索引里没有」——又回到了读失败伪装成没问题。
+ *
+ * 校验边界刻意收在「记录身份 + 关键结构字段」：
+ * - id 是记录身份，必须是非空字符串，缺失或类型错误即不可信；
+ * - fingerprint/file/status 参与去重与定位，存在时必须是字符串；
+ * - 行号字段存在时必须是数字（或数字字符串，兼容旧库）；
+ * - 序号类字段（lastSeenSeq/seq）保持宽容：脏值按 0 处理（seqOf 已兜底），
+ *   不能因为历史序号不干净就把整条意见丢掉。
+ */
+export function validateFindingRecord(raw) {
+  if (!isPlainRecord(raw)) {
+    const actual = raw === null ? 'null' : Array.isArray(raw) ? 'array' : typeof raw;
+    return {
+      ok: false,
+      errorCode: STORE_RECORD_ERROR.INVALID_RECORD,
+      errorMessage: `finding 记录不是对象（实际 ${actual}）`,
+    };
+  }
+  if (typeof raw.id !== 'string' || raw.id.trim() === '') {
+    const actual = raw.id === undefined ? 'undefined' : `${typeof raw.id}`;
+    return {
+      ok: false,
+      errorCode: STORE_RECORD_ERROR.INVALID_RECORD,
+      errorMessage: `finding 记录缺少合法的 id（id 实际 ${actual}）`,
+    };
+  }
+  for (const key of ['fingerprint', 'file', 'status']) {
+    const value = raw[key];
+    if (value === undefined || value === null) continue;
+    if (typeof value !== 'string') {
+      return {
+        ok: false,
+        errorCode: STORE_RECORD_ERROR.INVALID_RECORD,
+        errorMessage: `finding 记录字段 ${key} 类型非法（实际 ${typeof value}）`,
+      };
+    }
+  }
+  for (const key of ['line', 'lineStart', 'lineEnd', 'endLine']) {
+    const value = raw[key];
+    if (value === undefined || value === null) continue;
+    const numeric = typeof value === 'number' ? Number.isFinite(value) : typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value));
+    if (!numeric) {
+      return {
+        ok: false,
+        errorCode: STORE_RECORD_ERROR.INVALID_RECORD,
+        errorMessage: `finding 记录字段 ${key} 不是合法行号（实际 ${typeof value}）`,
+      };
+    }
+  }
+  return { ok: true, errorCode: null, errorMessage: null };
+}
+
+/** Change 记录结构校验（R33-NEW-2）：id 为审查回合身份，缺失/类型错误同样不可静默跳过 */
+export function validateChangeRecord(raw) {
+  if (!isPlainRecord(raw)) {
+    const actual = raw === null ? 'null' : Array.isArray(raw) ? 'array' : typeof raw;
+    return {
+      ok: false,
+      errorCode: STORE_RECORD_ERROR.INVALID_RECORD,
+      errorMessage: `change 记录不是对象（实际 ${actual}）`,
+    };
+  }
+  if (typeof raw.id !== 'string' || raw.id.trim() === '') {
+    const actual = raw.id === undefined ? 'undefined' : `${typeof raw.id}`;
+    return {
+      ok: false,
+      errorCode: STORE_RECORD_ERROR.INVALID_RECORD,
+      errorMessage: `change 记录缺少合法的 id（id 实际 ${actual}）`,
+    };
+  }
+  for (const key of ['file', 'repo']) {
+    const value = raw[key];
+    if (value === undefined || value === null) continue;
+    if (typeof value !== 'string') {
+      return {
+        ok: false,
+        errorCode: STORE_RECORD_ERROR.INVALID_RECORD,
+        errorMessage: `change 记录字段 ${key} 类型非法（实际 ${typeof value}）`,
+      };
+    }
+  }
+  return { ok: true, errorCode: null, errorMessage: null };
+}
+
+/**
+ * Store 数据不可读或不完整。
+ *
+ * 单独的错误类型是为了让调用方（门禁、接口）能区分「里面没有数据」和「读不出来」，
+ * 从而失败关闭，而不是继续按空库判定。
+ */
+export class StoreUnavailableError extends Error {
+  constructor(message, detail = {}) {
+    super(message);
+    this.name = 'StoreUnavailableError';
+    this.code = 'store_unavailable';
+    this.readState = detail.readState || STORE_READ_STATE.READ_FAILED;
+    // 可用性状态与读取状态分开：读取状态说「哪个文件怎么坏的」，可用性说「Store 还能不能用」
+    this.storeState = detail.storeState || STORE_STATE.DEGRADED_READ_FAILED;
+    this.file = detail.file || '';
+    this.line = detail.line ?? null;
+    this.byteOffset = detail.byteOffset ?? null;
+    this.errors = Array.isArray(detail.errors) ? detail.errors : [];
+  }
+}
+
 export class Store {
   constructor(dataDir) {
     this.dataDir = dataDir;
@@ -145,44 +317,309 @@ export class Store {
     this._replay();
   }
 
+  /**
+   * 回放两个数据文件并确定 Store 可用性（R33-NEW-1/NEW-2/NEW-3）。
+   *
+   * 关键点：
+   * - Findings 与 Changes 两个文件都必须检查，只查一个会让另一个文件的坏数据继续参与序号判断；
+   * - JSON 合法但结构非法（null、数组、缺 id、id 类型错误）不再 `continue` 静默跳过，
+   *   而是带着文件名与行号进入诊断，并把该文件标记为 INVALID_DATA；
+   * - 合法记录仍然保留在内存索引里供诊断与人工排查，但索引不完整这一事实必须能从
+   *   readState/degraded 看出来，查询与写入据此失败关闭；
+   * - 全程只读：不重建、不覆盖、不删除、不「修复」原始 JSONL。
+   */
   _replay() {
     let maxSeq = 0;
-    for (const line of this._readLines(this.findingsFile)) {
+    const errors = [];
+    const findingsRead = this._readLines(this.findingsFile);
+    const changesRead = this._readLines(this.changesFile);
+    errors.push(...findingsRead.errors, ...changesRead.errors);
+
+    for (const entry of findingsRead.entries) {
+      const verdict = validateFindingRecord(entry.value);
+      if (!verdict.ok) {
+        errors.push({
+          file: path.basename(this.findingsFile),
+          line: entry.line,
+          byteOffset: entry.byteOffset,
+          state: STORE_READ_STATE.INVALID_DATA,
+          errorCode: verdict.errorCode,
+          errorMessage: verdict.errorMessage,
+        });
+        continue;
+      }
       try {
-        const f = JSON.parse(line);
-        if (!f || !f.id) continue;
+        const f = entry.value;
         // 旧库里的记录只有 message/suggestion 与单一 ts：回放时在内存里补齐标准字段，
         // 但不回写磁盘——旧行保持原样可追溯，指纹与修复通道也不因字段补充而漂移
         const normalized = normalizeFindingShape(f);
         this.byFingerprint.set(f.fingerprint || findingFingerprint(normalized), normalized);
         // R04：审查序号必须跨重启单调递增，否则新回合会被当成过期结果丢弃
         maxSeq = Math.max(maxSeq, seqOf(normalized.lastSeenSeq), seqOf(f.lastSeenSeq));
-      } catch {
-        /* 跳过损坏行，绝不因为脏数据阻断启动 */
+      } catch (err) {
+        // 结构校验通过但归一化失败（例如状态字段无法归一）：同样属于数据不可信，记位置不静默丢弃
+        errors.push({
+          file: path.basename(this.findingsFile),
+          line: entry.line,
+          byteOffset: entry.byteOffset,
+          state: STORE_READ_STATE.INVALID_DATA,
+          errorCode: STORE_RECORD_ERROR.INVALID_RECORD,
+          errorMessage: sanitizeErrorMessage((err && err.message) || err) || 'finding 记录归一化失败',
+        });
       }
     }
-    for (const line of this._readLines(this.changesFile)) {
-      try {
-        const c = JSON.parse(line);
-        if (c && c.id) this.changes.set(c.id, c);
-        maxSeq = Math.max(maxSeq, seqOf(c?.seq), seqOf(c?.lastSeenSeq));
-      } catch {
-        /* ignore */
+
+    for (const entry of changesRead.entries) {
+      const verdict = validateChangeRecord(entry.value);
+      if (!verdict.ok) {
+        errors.push({
+          file: path.basename(this.changesFile),
+          line: entry.line,
+          byteOffset: entry.byteOffset,
+          state: STORE_READ_STATE.INVALID_DATA,
+          errorCode: verdict.errorCode,
+          errorMessage: verdict.errorMessage,
+        });
+        continue;
       }
+      const c = entry.value;
+      this.changes.set(c.id, c);
+      maxSeq = Math.max(maxSeq, seqOf(c.seq), seqOf(c.lastSeenSeq));
     }
+
+    const findingsState = this._fileStateOf(findingsRead.state, errors, this.findingsFile);
+    const changesState = this._fileStateOf(changesRead.state, errors, this.changesFile);
+    this.readState = {
+      findings: findingsState,
+      changes: changesState,
+      // 任一文件不可信，整个 Store 都不能被当成完整数据库
+      degraded: UNTRUSTED_READ_STATES.has(findingsState) || UNTRUSTED_READ_STATES.has(changesState),
+      storeState: this._storeStateOf(findingsState, changesState),
+      files: {
+        findings: this._fileDiagnostic(this.findingsFile, findingsState, findingsRead, errors),
+        changes: this._fileDiagnostic(this.changesFile, changesState, changesRead, errors),
+      },
+      errors,
+    };
     // 多个历史来源都要看：只恢复其中一个会让另一种记录把序号拉回低位
     this._seq = Math.max(seqOf(this._seq), maxSeq);
   }
 
-  _readLines(file) {
-    try {
-      return fs
-        .readFileSync(file, 'utf8')
-        .split('\n')
-        .filter((l) => l.trim().length > 0);
-    } catch {
-      return [];
+  /** 文件级读取状态：读取本身失败优先；读到但记录有问题则降级为 INVALID_DATA */
+  _fileStateOf(readState, errors, file) {
+    if (readState === STORE_READ_STATE.READ_FAILED || readState === STORE_READ_STATE.MISSING) return readState;
+    const name = path.basename(file);
+    return errors.some((item) => item.file === name) ? STORE_READ_STATE.INVALID_DATA : STORE_READ_STATE.READABLE;
+  }
+
+  /**
+   * 由两个文件的读取状态推导 Store 可用性。
+   * 读取失败优先于数据损坏：读不到的破坏面更大（连有多少记录都不知道）。
+   */
+  _storeStateOf(findingsState, changesState) {
+    const states = [findingsState, changesState];
+    if (states.includes(STORE_READ_STATE.READ_FAILED)) return STORE_STATE.DEGRADED_READ_FAILED;
+    if (states.includes(STORE_READ_STATE.INVALID_DATA)) return STORE_STATE.DEGRADED_INVALID_DATA;
+    return STORE_STATE.READY;
+  }
+
+  /**
+   * 单个数据文件的诊断明细（R33-NEW-3）。
+   * 字段固定为 file（文件名，不含目录）、state、errorCode（原始系统错误码）、
+   * errorMessage（脱敏摘要）、line/byteOffset（行级异常位置），便于差分定位，
+   * 不允许压成一句「读取失败」。
+   */
+  _fileDiagnostic(file, state, read, errors) {
+    const name = path.basename(file);
+    const fileErrors = errors.filter((item) => item.file === name);
+    if (state === STORE_READ_STATE.READ_FAILED) {
+      return {
+        file: name,
+        state,
+        errorCode: String((read.error && read.error.code) || 'UNKNOWN'),
+        errorMessage: sanitizeErrorMessage(read.error && read.error.message) || '数据文件读取失败',
+        line: null,
+        byteOffset: null,
+        errorCount: fileErrors.length,
+      };
     }
+    if (state === STORE_READ_STATE.MISSING) {
+      return {
+        file: name,
+        state,
+        errorCode: String((read.error && read.error.code) || 'ENOENT'),
+        errorMessage: '数据文件尚不存在（正常空 Store 初始化）',
+        line: null,
+        byteOffset: null,
+        errorCount: 0,
+      };
+    }
+    const first = fileErrors[0];
+    return {
+      file: name,
+      state,
+      errorCode: first ? first.errorCode : null,
+      errorMessage: first ? first.errorMessage : null,
+      line: first ? first.line : null,
+      byteOffset: first ? first.byteOffset : null,
+      errorCount: fileErrors.length,
+    };
+  }
+
+  /**
+   * 读取 JSONL 并返回显式状态：{ state, entries, errors, error }。
+   *
+   * 语义约束（R33 / R33-NEW-3）：
+   * - state 只可能是 MISSING / READABLE / READ_FAILED / INVALID_DATA；
+   * - 正常空文件是 READABLE，不是读取失败；
+   * - entries 只包含能被 JSON.parse 的行（带行号与字节偏移），不代表记录结构合法——
+   *   结构校验在 _replay 里做，两层都要留痕；
+   * - errors 逐条记录异常行：file（文件名）、line、byteOffset、state、errorCode、errorMessage，
+   *   既不删除、也不改写、更不重建原始数据。
+   */
+  _readLines(file) {
+    let text;
+    try {
+      text = fs.readFileSync(file, 'utf8');
+    } catch (err) {
+      return { state: this._readStateOfError(file, err), entries: [], errors: [], error: err };
+    }
+    const entries = [];
+    const errors = [];
+    const name = path.basename(file);
+    let byteOffset = 0;
+    const raw = text.split('\n');
+    for (let index = 0; index < raw.length; index += 1) {
+      const line = raw[index];
+      const lineStart = byteOffset;
+      byteOffset += Buffer.byteLength(line, 'utf8') + 1;
+      if (line.trim().length === 0) continue;
+      try {
+        entries.push({ line: index + 1, byteOffset: lineStart, value: JSON.parse(line) });
+      } catch (err) {
+        // 只记录不修复：损坏行可能承载未知但有用的信息，删掉就再也查不出来
+        errors.push({
+          file: name,
+          line: index + 1,
+          byteOffset: lineStart,
+          state: STORE_READ_STATE.INVALID_DATA,
+          errorCode: STORE_RECORD_ERROR.INVALID_JSON,
+          errorMessage: sanitizeErrorMessage((err && err.message) || err) || 'JSON 解析失败',
+        });
+      }
+    }
+    return {
+      state: errors.length ? STORE_READ_STATE.INVALID_DATA : STORE_READ_STATE.READABLE,
+      entries,
+      errors,
+      error: null,
+    };
+  }
+
+  /**
+   * 把读取异常翻译成读取状态。
+   *
+   * 只有「文件条目确实不存在 + 父目录结构正常」才算 MISSING（尚未初始化的空 Store）；
+   * ENOTDIR / EACCES / EPERM / EIO / EMFILE / ENFILE 等一律 READ_FAILED——
+   * 这些情况下文件可能就摆在原处，只是读不到，当成不存在等于假装数据没了。
+   * ENOENT 也要再核验一次：悬空符号链接的目录条目在、内容读不到，不能当成 MISSING。
+   */
+  _readStateOfError(file, err) {
+    const code = String((err && err.code) || '');
+    if (code !== 'ENOENT') return STORE_READ_STATE.READ_FAILED;
+    try {
+      fs.lstatSync(file);
+      // 条目在，但读不到内容：悬空链接/特殊文件，不是「尚未初始化」
+      return STORE_READ_STATE.READ_FAILED;
+    } catch (lstatErr) {
+      if (String((lstatErr && lstatErr.code) || '') !== 'ENOENT') return STORE_READ_STATE.READ_FAILED;
+    }
+    let parent;
+    try {
+      parent = fs.statSync(path.dirname(file));
+    } catch {
+      // 父目录查不到（不存在、被删、路径组件异常）：不是正常初始化，不能当成空 Store
+      return STORE_READ_STATE.READ_FAILED;
+    }
+    return parent.isDirectory() ? STORE_READ_STATE.MISSING : STORE_READ_STATE.READ_FAILED;
+  }
+
+  /**
+   * 读取状态不可信时拒绝作答。
+   *
+   * 关键调用链：_readLines → _replay → Finding 索引 → listFindings → reviewer.gate。
+   * 只要这里抛错，门禁就拿不到「0 条阻塞项」的结论，接口回落 500，
+   * 编方提交被拦截（失败关闭），不会因为读不到数据而默认放行。
+   */
+  _assertReadable(operation = 'read') {
+    this._raiseIfDegraded(operation);
+  }
+
+  /**
+   * 写入与序号分配前的可用性门禁（R33-NEW-1）。
+   *
+   * 为什么写入也要拦：Store 不可用时历史数据未知或不完整，此时
+   * - nextSeq() 分配出来的序号可能小于真实历史最大值 → 新回合被当成过期结果；
+   * - upsertFindings 会按不完整索引判定「新问题」→ 同一问题重复入库、旧结论被覆盖；
+   * - updateChange/setStatus/bumpRepairAttempt 会把决定写进一个已经不可信的库。
+   * 因此一律失败关闭，不允许用空数组/0/null 之类返回值伪装成功。
+   * readDiagnostics() 例外：诊断是排查入口，必须始终可读。
+   */
+  _assertReady(operation = 'write') {
+    this._raiseIfDegraded(operation);
+  }
+
+  /**
+   * 统一的拒绝出口：错误里带 Store 可用性、逐文件状态与脱敏原因，
+   * 但不带绝对路径（诊断要能定位，接口不该泄露目录结构）。
+   */
+  _raiseIfDegraded(operation) {
+    const state = this.readState || {};
+    if (!state.degraded) return;
+    const untrusted = ['findings', 'changes'].filter((key) => UNTRUSTED_READ_STATES.has(state[key]));
+    const storeState = state.storeState || STORE_STATE.DEGRADED_READ_FAILED;
+    const detail = untrusted.map((key) => `${key}=${state[key]}`).join(', ');
+    const reasons = untrusted
+      .map((key) => {
+        const info = (state.files || {})[key];
+        if (!info) return null;
+        const code = info.errorCode ? `[${info.errorCode}]` : '';
+        const at = info.line ? ` 第 ${info.line} 行` : '';
+        return `${info.file}${at}${code} ${info.errorMessage || ''}`.trim();
+      })
+      .filter(Boolean)
+      .join('；');
+    throw new StoreUnavailableError(
+      `Store 不可用（状态 ${storeState}，${detail}）${reasons ? `：${reasons}` : ''}；拒绝执行 ${operation}`,
+      {
+        readState: state[untrusted[0]] || STORE_READ_STATE.READ_FAILED,
+        storeState,
+        file: untrusted[0] === 'changes' ? path.basename(this.changesFile) : path.basename(this.findingsFile),
+        errors: state.errors || [],
+      },
+    );
+  }
+
+  /** 诊断入口：显式暴露读取状态与损坏行位置，供调用方区分「读失败」和「正常空库」 */
+  readDiagnostics() {
+    const state = this.readState || {};
+    return {
+      dataDir: this.dataDir,
+      findings: state.findings || STORE_READ_STATE.MISSING,
+      changes: state.changes || STORE_READ_STATE.MISSING,
+      degraded: Boolean(state.degraded),
+      // 可用性状态：读失败与数据损坏分开报，调用方不必自己从两个文件状态里推
+      storeState: state.storeState || STORE_STATE.READY,
+      // 写入/序号是否可用：等价于 !degraded，显式给出来省得调用方自己取反算错
+      writable: !state.degraded,
+      // 逐文件诊断：file / state / errorCode / errorMessage / line / byteOffset / errorCount
+      files: {
+        findings: { ...(state.files && state.files.findings) },
+        changes: { ...(state.files && state.files.changes) },
+      },
+      errors: (state.errors || []).map((item) => ({ ...item })),
+      indexed: { findings: this.byFingerprint.size, changes: this.changes.size },
+    };
   }
 
   _append(file, obj) {
@@ -190,6 +627,8 @@ export class Store {
   }
 
   recordChange(change) {
+    // R33-NEW-1：数据不可信时写盘 = 往不确定的历史上追加，先失败关闭
+    this._assertReady('recordChange');
     const record = { ...change, id: change.id || makeId('c'), ts: Date.now() };
     this.changes.set(record.id, record);
     this._append(this.changesFile, record);
@@ -204,6 +643,7 @@ export class Store {
    * 这里保持同 id 覆盖并补写一条完整记录，语义上以最后一条同 id 记录为准。
    */
   updateChange(id, patch = {}) {
+    this._assertReady('updateChange');
     if (!id || !patch || typeof patch !== 'object') return null;
     const current = this.changes.get(id) || {};
     const next = { ...current, ...patch, id, ts: Number(patch.ts) || Date.now() };
@@ -218,6 +658,10 @@ export class Store {
    * 序号小的那批即使晚到磁盘也不能覆盖序号大的那批。
    */
   nextSeq() {
+    // R33-NEW-1：历史最大序号可能藏在读不到/读坏的数据里，
+    // 此时分配出来的序号可能小于真实最大值，让新回合被误判为过期结果。
+    // 门禁必须在自增之前，拒绝时不得改动内存里的 _seq。
+    this._assertReady('nextSeq');
     this._seq = (this._seq || 0) + 1;
     return this._seq;
   }
@@ -230,6 +674,7 @@ export class Store {
    * 本轮结论属于过期结果，不得再改动 Finding。
    */
   latestSeqForFile(file, repo = null) {
+    this._assertReadable('latestSeqForFile');
     const targetFile = String(file || '');
     if (!targetFile) return 0;
     const targetRepo = repo ? String(repo) : null;
@@ -253,6 +698,8 @@ export class Store {
    * - OPEN / ACKED：就地更新，保持原有待办语义。
    */
   upsertFindings(rawFindings, meta = {}) {
+    // 索引不完整时「不存在同指纹」不代表真的不存在，写入会制造重复与覆盖，直接拒绝
+    this._assertReady('upsertFindings');
     const created = [];
     const updated = [];
     const reopened = [];
@@ -323,6 +770,7 @@ export class Store {
   }
 
   listFindings(filter = {}) {
+    this._assertReadable('listFindings');
     let items = [...this.byFingerprint.values()];
     if (filter.status) {
       const wanted = Array.isArray(filter.status) ? filter.status : [filter.status];
@@ -370,6 +818,7 @@ export class Store {
    * 非法状态直接拒绝，避免脏状态污染门禁判定。
    */
   setStatus(id, status, extra = {}) {
+    this._assertReady('setStatus');
     const nextStatus = normalizeStatus(status);
     if (!VALID_STATUSES.includes(nextStatus)) {
       throw new Error(`非法 finding 状态：${status}`);
@@ -401,6 +850,7 @@ export class Store {
    * 只记数、不改状态——计数本身不能把意见推进成已修复。
    */
   bumpRepairAttempt(id, extra = {}) {
+    this._assertReady('bumpRepairAttempt');
     for (const [fp, f] of this.byFingerprint) {
       if (f.id === id) {
         const now = Date.now();
@@ -421,11 +871,13 @@ export class Store {
   }
 
   getChange(id) {
+    this._assertReadable('getChange');
     return this.changes.get(id) || null;
   }
 
   /** 按时间倒序返回最近的变更记录（供协同台时间线与总览使用）。 */
   listChanges({ limit = 50, repo } = {}) {
+    this._assertReadable('listChanges');
     let items = [...this.changes.values()];
     if (repo !== undefined) {
       const wanted = String(repo || '')
@@ -443,6 +895,8 @@ export class Store {
   }
 
   stats() {
+    // 读不到数据时返回 total:0 等于告诉调用方「没有问题」，比报错危险得多
+    this._assertReady('stats');
     const items = [...this.byFingerprint.values()];
     const bySeverity = {};
     let active = 0;

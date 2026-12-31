@@ -8,7 +8,15 @@ import { applyEdits, backupFile, describeEdits, findFinding, requestFix } from '
 import { describeSelfCheck, runSelfCheck } from './selfcheck.js';
 import { LlmBudget } from './limiter.js';
 import { createCostLedger } from './cost.js';
-import { buildStructuredContext, renderStructuredContextForLlm } from './context.js';
+import {
+  PATH_POLICY,
+  PATH_REJECT,
+  buildStructuredContext,
+  renderStructuredContextForLlm,
+  resolveWorkspacePath,
+  sameWorkspacePath,
+  workspacePathPolicy,
+} from './context.js';
 import { createConcurrencyGate } from './concurrency.js';
 import { CATEGORY_VALUES, SEVERITY_VALUES, isValidCategory, isValidSeverity } from './engines.js';
 import {
@@ -1214,18 +1222,13 @@ export function createReviewer({ config, store, onEvent }) {
         kept.push(f);
         continue;
       }
-      const root = path.resolve(rootRaw);
-      // 协同区/仓库根都不可达时无法判断，保守保留，避免误清全部意见
-      if (!fs.existsSync(root)) {
-        kept.push(f);
-        continue;
-      }
-      const abs = path.resolve(root, rel);
-      if (abs !== root && !abs.startsWith(root + path.sep)) {
-        kept.push(f);
-        continue;
-      }
-      if (fs.existsSync(abs)) {
+      const root = String(rootRaw);
+      // R34：这里原来用 path.resolve + startsWith 判断「文件还在不在」，再用 existsSync 判定。
+      // 两条都只看字符串/跟随链接，仓库内一个悬空符号链接就能让 existsSync 返回 false，
+      // 从而把一条 open 意见当成「文件已消失」自动关闭 —— 等于用路径问题换门禁放行。
+      // 改成与读取/修复同一套解析：解析不出来（越界、悬空链接、父级不可达）就保守保留。
+      const resolved = resolveWorkspacePath(root, rel);
+      if (!resolved.ok || resolved.exists) {
         kept.push(f);
         continue;
       }
@@ -1336,8 +1339,67 @@ export function createReviewer({ config, store, onEvent }) {
         }) || finding;
     }
     const rootPath = finding.rootPath || config.workspace;
-    const abs = path.join(rootPath, finding.file);
-    if (!fs.existsSync(abs)) throw httpError(404, `文件不存在：${finding.file}`, 'file_not_found');
+    // R34：不能再用 path.join(rootPath, finding.file) 直接拼路径。
+    // Finding 库里的路径本身不可信（可能被篡改、可能是历史遗留的越界值），
+    // 字符串拼出来在仓库内也不代表真实目标在仓库内（符号链接可逃逸）。
+    // 这里与 readWorkspaceFile 共用同一套判定，读取与写入不会出现双标。
+    const target = resolveWorkspacePath(rootPath, finding.file);
+    // 「父目录不存在」属于目标本身不存在（404 语义），不是安全越界：明确失败、但错误码保持兼容
+    if (!target.ok && target.reason === PATH_REJECT.PARENT_MISSING) {
+      throw httpError(404, `文件不存在：${finding.file}`, 'file_not_found');
+    }
+    if (!target.ok) {
+      const err = httpError(
+        403,
+        `拒绝自动修复：路径越界或无法验证（${target.reason}）：${finding.file}`,
+        'path_rejected',
+      );
+      err.finding = finding;
+      err.pathReason = target.reason;
+      throw err;
+    }
+    // 目标不存在仍走原有 404 语义；但「父目录无法证明在仓库内」已经在上一步被拒
+    if (!target.exists) throw httpError(404, `文件不存在：${finding.file}`, 'file_not_found');
+    // R34-NEW-3：符号链接策略显式化。读取与写入的差别不是「读松写紧」，而是业务事实：
+    //   ① 仓库内普通文件（DIRECT）：读取允许，自动修复允许；
+    //   ② 中间目录是仓库内符号链接、最终目标是普通文件（INTERNAL_DIR_SYMLINK）：
+    //      读取允许；自动修复允许 —— 但只能写「已验证的真实目标」，写前复算引导身份一致，
+    //      写后回读校验，与普通文件走的是同一条写路径，不存在「链接就近道」；
+    //   ③ 最终目标本身是符号链接（INTERNAL_FILE_SYMLINK）：读取允许（内容相同），
+    //      自动修复拒绝 —— 写下去改的是另一个文件，与本次审查对象不是同一个；
+    //   ④ 指向仓库外的链接 / 悬空 / 循环 / 路径无法验证：resolveWorkspacePath 阶段即拒，
+    //      自动修复直接失败，Finding 保持原状（孤儿清理在解析失败时同样保守保留）。
+    // 剩余 TOCTOU 风险：没有任何跨平台 API 能把「一次 realpath」与「一次 write」合成原子操作，
+    // 中间目录在写前复算之后仍可能被替换；本实现保证「变了就不写」，不保证「不可能变」。
+    const pathPolicy = workspacePathPolicy(target);
+    if (pathPolicy?.policy === PATH_POLICY.INTERNAL_FILE_SYMLINK || target.isSymlink) {
+      const err = httpError(
+        403,
+        `拒绝自动修复：${finding.file} 是符号链接，实际写入目标为 ${target.real}，与审查目标不一致`,
+        'path_rejected',
+      );
+      err.finding = finding;
+      err.pathReason = PATH_REJECT.SYMLINK_TARGET;
+      err.pathPolicy = PATH_POLICY.INTERNAL_FILE_SYMLINK;
+      throw err;
+    }
+    // 后续读取、备份、写盘、复检统一用解析后的真实目标，保证「审查的文件 = 修复的文件」。
+    // 中间目录为仓库内链接时，real 已经是链接背后的真实路径，写入落在真实文件上。
+    const abs = target.real;
+
+    // R34-NEW-1：读「修复前内容」同样先复算再读 —— 校验到读取之间目标可能已被换掉，
+    // 复算结果与校验时不一致就一次都不读，避免拿 A 的内容去算 B 的补丁。
+    const beforeResolved = resolveWorkspacePath(rootPath, finding.file);
+    if (!beforeResolved.ok || !sameWorkspacePath(beforeResolved.real, abs)) {
+      const err = httpError(
+        409,
+        `修复目标在校验后发生变化，已中止：${finding.file}` +
+          `${beforeResolved.ok ? '' : `（${beforeResolved.reason}）`}`,
+        'path_changed',
+      );
+      err.finding = finding;
+      throw err;
+    }
 
     const before = fs.readFileSync(abs, 'utf8');
     const plan = await requestFix(config, finding, before);
@@ -1357,15 +1419,81 @@ export function createReviewer({ config, store, onEvent }) {
       throw httpError(409, `补丁无法精确应用：${reason}`, 'patch_conflict');
     }
 
-    const base = { finding, edits: describeEdits(plan.edits), note: plan.note || '', applied: false, closed: false };
+    // pathPolicy 一并回传：让调用方能看出这次修复走的是普通文件还是「中间目录为仓库内链接」，
+    // 而不是只能从日志里猜（策略本身见 fixFinding 入口处的注释与 r34 专项测试）
+    const base = {
+      finding,
+      edits: describeEdits(plan.edits),
+      note: plan.note || '',
+      applied: false,
+      closed: false,
+      pathPolicy: pathPolicy?.policy || PATH_POLICY.DIRECT,
+    };
     if (!input.apply) {
       // 预览阶段只做静态自检（语法/空文件/冲突标记），能提前拦下改坏的补丁
       const preview = runSelfCheck({ rootPath, relFile: finding.file, content: patched.text, lint: false });
       return { ...base, selfCheck: preview };
     }
 
+    // R34-S：检查与使用之间仍可能被替换（TOCTOU）——外部进程把中间目录换成符号链接，
+    // 检查时的「仓库内」已经不成立。写入前重新解析一次并要求真实目标与检查时完全一致，
+    // 变了就一次都不写。这里必须如实说明：这不是绝对保证，真正的原子性需要目录句柄/相对写入，
+    // 当前 Node.js 跨平台能力做不到，本实现的作用是把竞态窗口压到「一次 realpath 到一次 write」之间，
+    // 并保证「目标变了就不写」，而不是宣称彻底消除 TOCTOU。
+    const recheck = resolveWorkspacePath(rootPath, finding.file);
+    if (!recheck.ok || !sameWorkspacePath(recheck.real, target.real)) {
+      const err = httpError(
+        409,
+        `修复目标在生成补丁期间发生变化，已中止写入：${finding.file}` +
+          `${recheck.ok ? '' : `（${recheck.reason}）`}`,
+        'path_changed',
+      );
+      err.finding = finding;
+      throw err;
+    }
+
     const backup = backupFile(abs, config.dataDir);
-    fs.writeFileSync(abs, patched.text, 'utf8');
+    try {
+      fs.writeFileSync(abs, patched.text, 'utf8');
+    } catch (writeErr) {
+      // 写盘失败绝不能继续往下走（否则会报告「已修复」）。已写坏的部分按备份尽力还原。
+      let restored = false;
+      try {
+        fs.copyFileSync(backup, abs);
+        restored = fs.readFileSync(abs, 'utf8') === before;
+      } catch {
+        restored = false;
+      }
+      const err = httpError(
+        500,
+        `写入失败（${writeErr?.code || writeErr?.message || 'unknown'}），未标记为已修复` +
+          `${restored ? '；已按备份还原原文件' : `；请按备份手动回退：${backup}`}`,
+        'write_failed',
+      );
+      err.finding = finding;
+      err.backup = backup;
+      err.restored = restored;
+      throw err;
+    }
+    // R34-U：写入后回读一次，确认「真正被改的文件」就是「本次审查的那个文件」。
+    // 回读不一致说明路径在校验后被换掉（符号链接/并发写入），此时既不能报告成功，
+    // 也不能把意见置为 fixed。
+    let written = null;
+    try {
+      written = fs.readFileSync(abs, 'utf8');
+    } catch {
+      written = null;
+    }
+    if (written !== patched.text) {
+      const err = httpError(
+        409,
+        `写入后校验失败：${finding.file} 的实际内容与补丁不一致，已中止且未标记为已修复（备份：${backup}）`,
+        'write_verification_failed',
+      );
+      err.finding = finding;
+      err.backup = backup;
+      throw err;
+    }
     const selfCheck = runSelfCheck({
       rootPath,
       relFile: finding.file,

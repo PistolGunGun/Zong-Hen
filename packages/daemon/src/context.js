@@ -22,18 +22,400 @@ const IMPORT_PATTERN =
 const SYMBOL_PATTERN =
   /^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function\*?|class|const|let|var|def|func|interface|type|enum|struct)\s+([A-Za-z_$][\w$]*)/;
 
+/* --------------------------------------------------------------------------
+ * R34：工作区路径安全
+ *
+ * 旧判断是 `abs.startsWith(root + path.sep)`：只能证明「字符串在根目录下」。
+ * 仓库里一个指向 C:/Users/xxx 的符号链接，字符串依然在仓库内，实际读写已经逃逸；
+ * 父目录被换成符号链接、目标本身是悬空链接，也同样看不出来。
+ *
+ * 这里统一走五步，任何一步无法证明安全就失败关闭：
+ *   1. 根目录规范化（先 realpath 到真实根，后续所有比较都对真实根做）
+ *   2. 用户输入合法性（绝对路径 / 盘符 / UNC / NUL / 非字符串 / .. 越界）
+ *   3. 最近已存在父级的 realpath（中间目录里任何一层是符号链接都会被它解析出来）
+ *   4. 真实边界判断（path.relative 的首段是否为 ..，不是 startsWith）
+ *   5. 目标类型检查（必须是普通文件；悬空链接、循环链接一律拒绝）
+ * 读取（readWorkspaceFile）与自动修复（reviewer.fixFinding）调用同一个函数，
+ * 避免出现「读取禁止外部符号链接、修复却放行」的双标。
+ * -------------------------------------------------------------------------- */
+
+/** 路径拒绝原因：对外可读、可断言，避免上层靠错误字符串猜原因 */
+export const PATH_REJECT = Object.freeze({
+  ROOT_INVALID: 'root_invalid',
+  INVALID_INPUT: 'invalid_input',
+  EMPTY_PATH: 'empty_path',
+  ABSOLUTE_PATH: 'absolute_path',
+  PATH_ESCAPE: 'path_escape',
+  NOT_A_DIRECTORY: 'not_a_directory',
+  NOT_A_FILE: 'not_a_file',
+  PARENT_MISSING: 'parent_missing',
+  SYMLINK_OUTSIDE: 'symlink_outside',
+  SYMLINK_DANGLING: 'symlink_dangling',
+  SYMLINK_LOOP: 'symlink_loop',
+  SYMLINK_TARGET: 'symlink_target',
+  UNRESOLVABLE: 'unresolvable',
+});
+
+/**
+ * 用户输入规范化。
+ * `/` 和 `\` 在两侧都当分隔符：Linux 上 `..\..\etc\passwd` 若只按 `/` 切，
+ * 会被当成一个普通文件名而放行，两个平台的语义就对不上了。
+ */
+function normalizeWorkspaceInput(file) {
+  if (typeof file !== 'string') return { ok: false, reason: PATH_REJECT.INVALID_INPUT };
+  if (!file.trim()) return { ok: false, reason: PATH_REJECT.EMPTY_PATH };
+  if (file.includes('\0')) return { ok: false, reason: PATH_REJECT.INVALID_INPUT };
+  const unified = file.replace(/\\/g, '/');
+  // UNC（\\server\share）与 POSIX 绝对路径都不是「工作区内的相对路径」
+  if (unified.startsWith('/')) return { ok: false, reason: PATH_REJECT.ABSOLUTE_PATH };
+  // 盘符：C:/x、C:\x、C:x（盘符相对）都拒绝，避免在别的盘上解析
+  if (/^[A-Za-z]:/.test(unified)) return { ok: false, reason: PATH_REJECT.ABSOLUTE_PATH };
+  const segments = [];
+  for (const seg of unified.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      // 只有「已经在根之下」才允许回退；回退到根外即越界
+      if (!segments.length) return { ok: false, reason: PATH_REJECT.PATH_ESCAPE };
+      segments.pop();
+      continue;
+    }
+    segments.push(seg);
+  }
+  if (!segments.length) return { ok: false, reason: PATH_REJECT.EMPTY_PATH };
+  return { ok: true, segments };
+}
+
+function realpathOf(target) {
+  const native = typeof fs.realpathSync.native === 'function' ? fs.realpathSync.native : null;
+  return native ? native(target) : fs.realpathSync(target);
+}
+
+/**
+ * 真实边界判断：用 path.relative 而不是 startsWith。
+ * Windows 下 path.win32.relative 自身按大小写不敏感比较，所以 `D:\Repo` 与 `d:\repo\x`
+ * 不会被误判成越界；POSIX 下则是严格区分大小写，两个平台都不会出现「少写一个字符就逃逸」。
+ */
+function insideRealRoot(realRoot, target) {
+  const rel = path.relative(realRoot, target);
+  if (rel === '') return true;
+  if (path.isAbsolute(rel)) return false;
+  return rel.split(/[\\/]/)[0] !== '..';
+}
+
+/**
+ * 把「仓库根 + 相对路径」解析成可安全使用的绝对路径。
+ * @param {string} root 仓库/工作区根目录（可以为符号链接，内部会换成真实根）
+ * @param {string} file 用户或 Finding 提供的相对路径
+ * @returns {{ok:boolean, reason:string|null, root:string|null, abs:string|null,
+ *   real:string|null, rel:string|null, exists:boolean, isFile:boolean, error?:string|null}}
+ *   abs 为按真实根拼出的路径；real 为经过父级 realpath 解析的真实目标（写入用这个）；
+ *   exists=false 表示目标尚未创建，但父级已被证明在根内。
+ */
+export function resolveWorkspacePath(root, file) {
+  const reject = (reason, extra = {}) => ({
+    ok: false,
+    reason,
+    root: null,
+    abs: null,
+    real: null,
+    rel: null,
+    exists: false,
+    isFile: false,
+    ...extra,
+  });
+
+  if (typeof root !== 'string' || !root.trim() || root.includes('\0')) {
+    return reject(PATH_REJECT.ROOT_INVALID);
+  }
+  let realRoot = null;
+  try {
+    realRoot = realpathOf(path.resolve(root));
+    if (!fs.statSync(realRoot).isDirectory()) return reject(PATH_REJECT.ROOT_INVALID);
+  } catch {
+    return reject(PATH_REJECT.ROOT_INVALID);
+  }
+
+  const norm = normalizeWorkspaceInput(file);
+  if (!norm.ok) return reject(norm.reason);
+
+  const abs = path.resolve(realRoot, ...norm.segments);
+  if (!insideRealRoot(realRoot, abs)) return reject(PATH_REJECT.PATH_ESCAPE);
+
+  // 找到「最近一个已存在的祖先」。目标还不存在只是「尚未创建」，
+  // 既不等于安全也不等于危险——它的父级才决定它将来落在哪。
+  let probe = abs;
+  const tail = [];
+  let probeStat = null;
+  for (;;) {
+    try {
+      probeStat = fs.lstatSync(probe);
+      break;
+    } catch (err) {
+      const code = err?.code;
+      if (code === 'ENOENT') {
+        const parent = path.dirname(probe);
+        if (parent === probe) return reject(PATH_REJECT.UNRESOLVABLE);
+        tail.unshift(path.basename(probe));
+        probe = parent;
+        continue;
+      }
+      // ENOTDIR：路径中间某一层是普通文件；其余错误码（EACCES 等）同样无法证明安全
+      if (code === 'ENOTDIR') return reject(PATH_REJECT.NOT_A_DIRECTORY);
+      return reject(PATH_REJECT.UNRESOLVABLE, { error: code || null });
+    }
+  }
+
+  let realAncestor = null;
+  try {
+    realAncestor = realpathOf(probe);
+  } catch (err) {
+    const code = err?.code;
+    if (code === 'ELOOP') return reject(PATH_REJECT.SYMLINK_LOOP);
+    // lstat 能看到条目但解析不到目标：悬空符号链接，绝不能当成「文件不存在」放行
+    if (code === 'ENOENT') return reject(PATH_REJECT.SYMLINK_DANGLING);
+    return reject(PATH_REJECT.UNRESOLVABLE, { error: code || null });
+  }
+  if (!insideRealRoot(realRoot, realAncestor)) return reject(PATH_REJECT.SYMLINK_OUTSIDE);
+
+  // 只允许「目标本身还没创建」；中间目录缺失意味着父级结构无法证明，
+  // 不能当成「路径安全、等着创建」处理（否则 ../ 之外的目录结构变化也能被放行）。
+  if (tail.length > 1) return reject(PATH_REJECT.PARENT_MISSING);
+
+  const real = tail.length ? path.join(realAncestor, ...tail) : realAncestor;
+  if (!insideRealRoot(realRoot, real)) return reject(PATH_REJECT.SYMLINK_OUTSIDE);
+
+  const exists = tail.length === 0;
+  let isSymlink = Boolean(probeStat && probeStat.isSymbolicLink());
+  if (exists) {
+    let stat = probeStat;
+    if (isSymlink) {
+      // 内部符号链接：真实目标已经在上面校验过在根内，按文件类型继续判断
+      try {
+        stat = fs.statSync(probe);
+      } catch {
+        return reject(PATH_REJECT.SYMLINK_DANGLING);
+      }
+    }
+    if (!stat || !stat.isFile()) return reject(PATH_REJECT.NOT_A_FILE);
+  } else {
+    isSymlink = false;
+  }
+
+  return {
+    ok: true,
+    reason: null,
+    root: realRoot,
+    abs,
+    real,
+    rel: norm.segments.join('/'),
+    exists,
+    isFile: exists,
+    isSymlink,
+    error: null,
+  };
+}
+
+/** 两个路径是否指向同一位置（Windows 下大小写不敏感，与文件系统语义一致） */
+export function sameWorkspacePath(a, b) {
+  if (!a || !b) return false;
+  const na = path.resolve(a);
+  const nb = path.resolve(b);
+  if (na === nb) return true;
+  return process.platform === 'win32' && na.toLowerCase() === nb.toLowerCase();
+}
+
+/**
+ * 读取中止的分类（R34-NEW-1）。
+ * 130 行前的实现只用 null 表示「没读到」，调用方无法区分「越界被拒」「读的过程中被换掉」
+ * 「目标不是普通文件」「文件消失」「权限不足」——这几种情况的处置完全不同，必须分类。
+ */
+export const READ_REJECT = {
+  PATH_REJECTED: 'path_rejected',
+  PATH_CHANGED: 'path_changed',
+  NOT_A_FILE: 'not_a_file',
+  VANISHED: 'vanished',
+  NOT_A_DIRECTORY: 'not_a_directory',
+  PERMISSION_DENIED: 'permission_denied',
+  SYMLINK_LOOP: 'symlink_loop',
+  RESOURCE_EXHAUSTED: 'resource_exhausted',
+  UNKNOWN: 'unknown',
+};
+
+/** 系统错误码 -> 读取中止分类；不认识的错误码一律 UNKNOWN，不猜成「文件不存在」 */
+function classifyReadError(code) {
+  switch (code) {
+    case 'ENOENT':
+      return READ_REJECT.VANISHED;
+    case 'ENOTDIR':
+      return READ_REJECT.NOT_A_DIRECTORY;
+    case 'EISDIR':
+      return READ_REJECT.NOT_A_FILE;
+    case 'EACCES':
+    case 'EPERM':
+      return READ_REJECT.PERMISSION_DENIED;
+    case 'ELOOP':
+      return READ_REJECT.SYMLINK_LOOP;
+    case 'EMFILE':
+    case 'ENFILE':
+    case 'EIO':
+    case 'ENOMEM':
+      return READ_REJECT.RESOURCE_EXHAUSTED;
+    default:
+      return READ_REJECT.UNKNOWN;
+  }
+}
+
+/**
+ * 文件身份：优先 dev:ino；取不到（部分文件系统/平台给 0 或非数字）时退化为 size+mtime+ctime。
+ * 目的不是做强身份认证，而是让「同一个路径下换了一个文件」这件事在两次 stat 之间可见。
+ */
+function fileIdentity(stat) {
+  if (!stat) return null;
+  const ino = Number(stat.ino);
+  const dev = Number(stat.dev);
+  if (Number.isFinite(ino) && ino !== 0) return `dev:${dev}:ino:${ino}`;
+  const size = Number(stat.size);
+  const mtime = Number(stat.mtimeMs ?? stat.mtime);
+  const ctime = Number(stat.ctimeMs ?? stat.ctime);
+  if (!Number.isFinite(size) || !Number.isFinite(mtime)) return null;
+  return `size:${size}:mtime:${mtime}:ctime:${Number.isFinite(ctime) ? ctime : ''}`;
+}
+
+/**
+ * 打开标志。POSIX 上加 O_NOFOLLOW：realpath 之后最终组件若被换成符号链接，open 直接 ELOOP，
+ * 不会顺着链接读到别处（Linux/macOS 实测语义；O_NOFOLLOW 只作用于最终组件，不影响中间目录）。
+ * Windows 没有该标志的等价物（fs.constants.O_NOFOLLOW 为 undefined），只能用 'r'，
+ * 这一点平台差异由 fstat 身份核对与读后复算弥补，不能假装存在同等保护。
+ */
+function readOpenFlags() {
+  const O = fs.constants || {};
+  if (process.platform === 'win32') return 'r';
+  if (O.O_RDONLY == null) return 'r';
+  return O.O_RDONLY | (O.O_NOFOLLOW || 0);
+}
+
+/**
+ * 带复核的读取（R34-NEW-1）。
+ *
+ * 步骤：resolveWorkspacePath（唯一入口，不绕过、不另立标准）→ 记录已验证真实目标的身份
+ * → 用「已验证真实路径」打开（POSIX 加 O_NOFOLLOW）→ fstat 核对打开的是不是校验过的那个文件
+ * → 按文件描述符读内容 → 读完后重新解析相对路径，要求真实目标与打开前一致 → 才交还内容。
+ *
+ * 为什么不再读 resolved.abs：abs 是按字符串拼出来的路径，检查完成到 open 之间，
+ * 它可能已经被换成符号链接；real 是 realpath 的结果，同样可能被换，但至少不会「本来就是链接」。
+ *
+ * 剩余风险（必须如实说明）：Node.js 没有「目录句柄 + 相对名」这类跨平台 API，
+ * Windows 也没有 O_NOFOLLOW，所以「最后一次 realpath」到「open」之间始终存在真实窗口。
+ * 本实现保证的是：窗口内目标一旦变化，宁可读不到也不返回内容（不会回退到未验证路径），
+ * 绝不声称已彻底消除 TOCTOU。
+ */
+export function readVerifiedWorkspaceFile(root, file) {
+  const fail = (reason, extra = {}) => ({
+    ok: false,
+    reason,
+    text: null,
+    real: null,
+    pathReason: null,
+    errorCode: null,
+    ...extra,
+  });
+
+  const resolved = resolveWorkspacePath(root, file);
+  if (!resolved.ok) {
+    return fail(READ_REJECT.PATH_REJECTED, { pathReason: resolved.reason, errorCode: resolved.error || null });
+  }
+  if (!resolved.exists || !resolved.isFile) return fail(READ_REJECT.NOT_A_FILE);
+
+  const real = resolved.real;
+  if (!real) return fail(READ_REJECT.PATH_REJECTED, { pathReason: resolved.reason || null });
+
+  let expected = null;
+  try {
+    const before = fs.lstatSync(real);
+    // real 是 realpath 的结果，正常不会再是链接；若此时已是链接，说明解析之后被换过一次
+    if (before.isSymbolicLink()) return fail(READ_REJECT.PATH_CHANGED);
+    expected = fileIdentity(before);
+  } catch (err) {
+    return fail(classifyReadError(err?.code), { errorCode: err?.code || null });
+  }
+
+  let fd = null;
+  try {
+    fd = fs.openSync(real, readOpenFlags());
+  } catch (err) {
+    return fail(classifyReadError(err?.code), { errorCode: err?.code || null });
+  }
+
+  let opened = null;
+  let text = null;
+  let readReason = null;
+  let readCode = null;
+  try {
+    const openedStat = fs.fstatSync(fd);
+    if (!openedStat.isFile()) {
+      readReason = READ_REJECT.NOT_A_FILE;
+    } else {
+      opened = fileIdentity(openedStat);
+      text = fs.readFileSync(fd, 'utf8');
+    }
+  } catch (err) {
+    readReason = classifyReadError(err?.code);
+    readCode = err?.code || null;
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // 关闭失败不影响本次读取结论，句柄由进程退出兜底
+    }
+  }
+  if (readReason) return fail(readReason, { errorCode: readCode });
+
+  // 同一个路径、不同的文件：检查后目标被替换（换成另一个文件或换成符号链接都算）
+  if (expected && opened && expected !== opened) return fail(READ_REJECT.PATH_CHANGED);
+
+  // 读完之后复算一次：相对路径的含义变了（中间目录被换成链接、目标被换掉），内容一律不交出去
+  const after = resolveWorkspacePath(root, file);
+  if (!after.ok) {
+    return fail(READ_REJECT.PATH_REJECTED, { pathReason: after.reason, errorCode: after.error || null });
+  }
+  if (!sameWorkspacePath(after.real, real)) return fail(READ_REJECT.PATH_CHANGED);
+
+  return { ok: true, reason: null, text, real, pathReason: null, errorCode: null };
+}
+
+/**
+ * 符号链接策略分类（R34-NEW-3）：把「链接出现在哪一层」显式化，
+ * 而不是只用一个「最终目标是不是链接」的布尔值去覆盖所有情况。
+ *
+ *   DIRECT                仓库内普通文件（含尚未创建的目标）：读取允许、自动修复允许
+ *   INTERNAL_DIR_SYMLINK  中间目录是仓库内符号链接、最终目标是普通文件：读取允许，
+ *                         自动修复允许，但只能写已验证真实目标，写前复算 + 身份一致 + 写后回读
+ *   INTERNAL_FILE_SYMLINK 最终目标本身是仓库内符号链接：读取允许（内容相同），自动修复拒绝
+ *
+ * 指向仓库外的链接、悬空链接、循环链接、路径无法验证：在 resolveWorkspacePath 阶段就被拒，
+ * 不会走到这里，读取与自动修复都是失败关闭。
+ */
+export const PATH_POLICY = {
+  DIRECT: 'direct',
+  INTERNAL_DIR_SYMLINK: 'internal_dir_symlink',
+  INTERNAL_FILE_SYMLINK: 'internal_file_symlink',
+};
+
+export function workspacePathPolicy(resolved) {
+  if (!resolved || !resolved.ok) return null;
+  const viaSymlink = Boolean(resolved.abs && resolved.real) && !sameWorkspacePath(resolved.abs, resolved.real);
+  const realTarget = resolved.real || null;
+  if (resolved.isSymlink) return { policy: PATH_POLICY.INTERNAL_FILE_SYMLINK, viaSymlink, realTarget };
+  if (viaSymlink) return { policy: PATH_POLICY.INTERNAL_DIR_SYMLINK, viaSymlink, realTarget };
+  return { policy: PATH_POLICY.DIRECT, viaSymlink, realTarget };
+}
+
 function readWorkspaceFile(config, file, rootOverride) {
   const root0 = rootOverride || config?.workspace;
   if (!config || !root0 || !file) return null;
-  const abs = path.resolve(root0, file);
-  const root = path.resolve(root0);
-  // 越界保护：只允许读限定根目录（协同区多仓库时即仓库根）内的文件
-  if (abs !== root && !abs.startsWith(root + path.sep)) return null;
-  try {
-    return fs.readFileSync(abs, 'utf8');
-  } catch {
-    return null;
-  }
+  // 越界、无法验证、读取途中路径变化、目标不是普通文件（含悬空链接）：一律当作读不到，绝不返回内容
+  const out = readVerifiedWorkspaceFile(root0, file);
+  return out.ok ? out.text : null;
 }
 
 function mergeSpans(points, radius, total) {
@@ -237,17 +619,10 @@ function normalizeRel(value) {
 /** 限定根目录内读取文本，带字节上限，越界与超限一律返回 '' */
 function readRelative(root, rel, maxChars = CONTEXT_LIMITS.ruleChars) {
   if (!root || !rel) return '';
-  try {
-    const abs = path.resolve(root, rel);
-    const base = path.resolve(root);
-    if (abs !== base && !abs.startsWith(base + path.sep)) return '';
-    const stat = fs.statSync(abs);
-    if (!stat.isFile()) return '';
-    const text = fs.readFileSync(abs, 'utf8');
-    return String(text).slice(0, maxChars);
-  } catch {
-    return '';
-  }
+  // R34：与 readWorkspaceFile 完全同一套边界与读取复核，不在这里另立标准
+  const out = readVerifiedWorkspaceFile(root, rel);
+  if (!out.ok) return '';
+  return String(out.text).slice(0, maxChars);
 }
 
 /**
