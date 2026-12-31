@@ -1,0 +1,8 @@
+node_modules/
+dist/
+coverage/
+.zonghen/
+.trae/
+.git/
+package-lock.json
+*.log

@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self' http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:*; object-src 'none'; base-uri 'none'; form-action 'self'"
+    />
+    <title>纵横 · 双 AI 编译助手协同台</title>
+    <!-- 首帧主题引导：必须在样式表之前同步执行，否则首帧会按系统主题闪一下 -->
+    <script src="/app/theme-boot.js?v=20261229144500"></script>
+    <link rel="stylesheet" href="/app/app.css?v=20261229144500" />
+  </head>
+  <body>
+    <div class="window" id="win">
+      <div class="progress" aria-hidden="true"><div class="bar" id="progressBar"></div></div>
+
+      <!-- 标题栏 -->
+      <header class="titlebar">
+        <div class="titlebar-left">
+          <svg
+            class="app-logo"
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            fill="none"
+            aria-hidden="true"
+            focusable="false"
+          >
+            <circle cx="9" cy="12" r="6.2" stroke="currentColor" stroke-width="1.6" opacity=".95" />
+            <circle cx="15" cy="12" r="6.2" stroke="currentColor" stroke-width="1.6" opacity=".55" />
+          </svg>
+        </div>
+        <div class="titlebar-title">
+          <span>纵横</span>
+          <span class="ver" id="appVer">v0.4.0</span>
+        </div>
+        <div class="titlebar-right">
+          <span class="pill" id="pillDaemon"><i class="dot" aria-hidden="true"></i>连接中</span>
+          <span class="pill" id="pillLlm">LLM 未知</span>
+          <span class="pill" id="pillGate">门禁 —</span>
+          <button
+            type="button"
+            class="icon-btn"
+            id="btnTheme"
+            title="切换明暗"
+            aria-label="切换明暗主题"
+            aria-pressed="false"
+          >
+            ◐
+          </button>
+          <button type="button" class="icon-btn" id="btnRefresh" title="刷新" aria-label="刷新协同状态">⟳</button>
+        </div>
+      </header>
+
+      <div class="body-area">
+        <!-- 侧栏 -->
+        <aside class="sidebar">
+          <div class="side-brand">
+            <div class="brand-line">双助手协同</div>
+            <div class="brand-sub">Assistant × Trae</div>
+          </div>
+          <nav class="nav" id="nav" aria-label="主导航">
+            <button type="button" class="nav-item active" data-view="workbench" aria-current="page">
+              <span class="ni-ico" aria-hidden="true">▤</span><span>工作台</span>
+            </button>
+            <button type="button" class="nav-item" data-view="overview">
+              <span class="ni-ico" aria-hidden="true">◎</span><span>协同总览</span>
+            </button>
+            <button type="button" class="nav-item" data-view="review">
+              <span class="ni-ico" aria-hidden="true">☑</span><span>审查意见</span>
+              <em class="badge hidden" id="badgeOpen" aria-label="待处理意见数">0</em>
+            </button>
+            <button type="button" class="nav-item" data-view="trend">
+              <span class="ni-ico" aria-hidden="true">◔</span><span>审查趋势</span>
+            </button>
+            <div class="nav-sep">协作通道</div>
+            <button type="button" class="nav-item" data-view="dispatch">
+              <span class="ni-ico" aria-hidden="true">➤</span><span>派单协作</span>
+            </button>
+            <button type="button" class="nav-item" data-view="worktree">
+              <span class="ni-ico" aria-hidden="true">⑂</span><span>隔离工作区</span>
+            </button>
+            <button type="button" class="nav-item" data-view="settings">
+              <span class="ni-ico" aria-hidden="true">⚙</span><span>设置与接入</span>
+            </button>
+          </nav>
+          <div class="side-foot">
+            <div class="ws-label">当前工作区</div>
+            <div class="ws-path" id="sideWorkspace" title="">—</div>
+          </div>
+        </aside>
+
+        <!-- 主区 -->
+        <main class="content" id="content" aria-label="主内容" tabindex="-1">
+          <div class="page-loading" role="status">正在读取协同状态…</div>
+        </main>
+      </div>
+
+      <footer class="statusbar">
+        <span id="statusText" role="status" aria-live="polite">就绪</span>
+        <span class="grow"></span>
+        <span id="statusClock"></span>
+      </footer>
+    </div>
+
+    <div class="toast-wrap" id="toastWrap" role="status" aria-live="polite"></div>
+
+    <script type="module" src="/app/app.js?v=20261229144500"></script>
+  </body>
+</html>

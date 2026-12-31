@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'" />
+    <title>纵横</title>
+    <style>
+      :root {
+        color-scheme: dark;
+      }
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        background: #0b1220;
+        color: #cbd5e1;
+        font-family: 'Segoe UI', 'Microsoft YaHei', system-ui, sans-serif;
+        -webkit-app-region: drag;
+      }
+      .wrap {
+        height: 100%;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 14px;
+      }
+      .rings {
+        position: relative;
+        width: 56px;
+        height: 56px;
+      }
+      .ring {
+        position: absolute;
+        top: 0;
+        width: 36px;
+        height: 36px;
+        margin-top: 10px;
+        border: 2px solid #60a5fa;
+        border-radius: 50%;
+        animation: pulse 1.4s ease-in-out infinite;
+      }
+      .ring:nth-child(1) {
+        left: 0;
+      }
+      .ring:nth-child(2) {
+        right: 0;
+        opacity: 0.55;
+        animation-delay: 0.2s;
+      }
+      .title {
+        font-size: 14px;
+        letter-spacing: 0.04em;
+      }
+      .sub {
+        font-size: 12px;
+        color: #64748b;
+      }
+      @keyframes pulse {
+        0%,
+        100% {
+          transform: scale(1);
+          opacity: 0.45;
+        }
+        50% {
+          transform: scale(1.16);
+          opacity: 1;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .ring {
+          animation: none;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <div class="rings" aria-hidden="true"><i class="ring"></i><i class="ring"></i></div>
+      <div class="title">纵横正在启动本地协同服务</div>
+      <div class="sub">首次启动需要初始化工作区，请稍候</div>
+    </div>
+  </body>
+</html>

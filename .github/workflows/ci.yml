@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - 'r*-*'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: lint-and-test (${{ matrix.os }} / node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      # 两个平台都要跑完：一个平台失败不能被另一个平台的绿灯掩盖
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+        node:
+          - '22'
+    env:
+      CI: 'true'
+      # 测试只跑 daemon 的 node 测试，不需要 electron 二进制，跳过可避免无谓下载与网络失败
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - name: Show environment
+        run: |
+          node -p "process.platform + ' | ' + process.version + ' | ' + require('os').type() + ' ' + require('os').release()"
+          npm -v
+
+      # 依赖安装失败必须直接终止（默认即失败终止，不加重试、不忽略）
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      # ESLint 失败必须导致 CI 失败
+      - name: Lint
+        run: npm run lint
+
+      # 逐文件独立进程运行（等价全量），退出码与统计来自真实 TAP 输出，
+      # 任一文件失败或报告不完整即非零退出；两个平台使用同一脚本与同一范围。
+      - name: Test (full suite)
+        run: node scripts/ci-run-tests.mjs
+
+      - name: Upload test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-report-${{ matrix.os }}-node${{ matrix.node }}
+          path: |
+            ci-artifacts/ci-report.json
+            ci-artifacts/logs/
+          if-no-files-found: warn
+          retention-days: 14

@@ -1,0 +1,97 @@
+/* 桌面壳专用样式：由主进程 insertCSS 注入，因此不受页面 CSP 限制。 */
+
+/* 顶部标题栏整条可拖动窗口，交互控件除外 */
+.titlebar {
+  -webkit-app-region: drag;
+}
+
+/* 标题栏各分区（含右侧空白区）都必须可拖动，交互控件单独排除 */
+.titlebar-left,
+.titlebar-title,
+.titlebar-right,
+.titlebar-right .pill {
+  -webkit-app-region: drag;
+}
+
+.titlebar button,
+.titlebar .pill,
+.titlebar a,
+.titlebar input,
+.titlebar select {
+  -webkit-app-region: no-drag;
+}
+
+/* 为 Windows 原生窗口控制按钮（titleBarOverlay）预留右上角空间 */
+html[data-shell='desktop'] .titlebar-right {
+  /* Windows 原生三枚窗口控件宽约 138px，再留 12px 与标题栏左右内边距对齐 */
+  padding-right: 138px;
+}
+
+html[data-shell='desktop'] .titlebar-left {
+  padding-left: 2px;
+}
+
+html[data-shell='desktop'] .titlebar-title {
+  align-items: center;
+}
+
+/* 工作区切换按钮 */
+.mo-ws {
+  -webkit-app-region: no-drag;
+  margin-left: 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 320px;
+  height: 28px;
+  padding: 0 11px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1;
+  transition: border-color 160ms cubic-bezier(0.2, 0, 0, 1), background 160ms cubic-bezier(0.2, 0, 0, 1);
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.mo-ws:hover {
+  border-color: rgba(96, 165, 250, 0.75);
+}
+
+.mo-ws:focus-visible {
+  outline: 2px solid rgba(96, 165, 250, 0.9);
+  outline-offset: 1px;
+}
+
+.mo-ws-dot {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #22c55e;
+}
+
+.mo-ws-dot.is-bad {
+  background: #ef4444;
+}
+
+.mo-ws-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mo-ws-caret {
+  flex: 0 0 auto;
+  opacity: 0.7;
+  font-size: 10.5px;
+}
+
+/* 桌面模式隐藏 Web 端的 token 录入入口（token 由外壳注入） */
+html[data-shell='desktop'] .token-row,
+html[data-shell='desktop'] [data-web-only='1'] {
+  display: none !important;
+}

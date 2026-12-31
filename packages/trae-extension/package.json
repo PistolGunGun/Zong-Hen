@@ -1,0 +1,74 @@
+{
+  "name": "zonghen-trae",
+  "displayName": "纵横 - 并行审查",
+  "description": "Trae 写代码时，外部助手同步审查：保存即检查，问题实时进 Problems 面板并回灌 Trae 规则",
+  "version": "0.1.0",
+  "publisher": "zonghen",
+  "private": true,
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./src/extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "zonghen.reviewCurrentFile",
+        "title": "纵横: 立即审查当前文件"
+      },
+      {
+        "command": "zonghen.showFindings",
+        "title": "纵横: 查看未处理问题"
+      },
+      {
+        "command": "zonghen.applyRules",
+        "title": "纵横: 同步审查规则到 .trae/rules"
+      },
+      {
+        "command": "zonghen.checkConnection",
+        "title": "纵横: 检查服务连接"
+      }
+    ],
+    "configuration": {
+      "title": "纵横",
+      "properties": {
+        "zonghen.daemonUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:43117",
+          "description": "本地审查服务地址"
+        },
+        "zonghen.token": {
+          "type": "string",
+          "default": "",
+          "description": "服务鉴权令牌，与服务端 ZONGHEN_TOKEN 一致；留空表示不鉴权"
+        },
+        "zonghen.reviewOnSave": {
+          "type": "boolean",
+          "default": true,
+          "description": "保存文件时自动发起审查"
+        },
+        "zonghen.minDiagnosticSeverity": {
+          "type": "string",
+          "enum": [
+            "blocker",
+            "major",
+            "minor",
+            "nit"
+          ],
+          "default": "minor",
+          "description": "进入 Problems 面板的最低严重级别"
+        },
+        "zonghen.gitDiffContext": {
+          "type": "number",
+          "default": 3,
+          "description": "提取变更时 git diff 的上下文行数"
+        }
+      }
+    }
+  }
+}

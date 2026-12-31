@@ -1,0 +1,18 @@
+﻿# 纵横（ZongHen）运行数据：含 API Key、审查流水、隔离工作区，禁止入库
+.zonghen/
+
+# 依赖与构建产物
+node_modules/
+dist/
+dist-*/
+out/
+release/
+output/
+*.log
+.eslintcache
+
+# CI 本地/流水线产出的测试报告与日志（运行时生成，不进仓库）
+ci-artifacts/
+
+# 审查规则文件由 daemon 自动生成，不入库
+.trae/rules/assistant-review.md

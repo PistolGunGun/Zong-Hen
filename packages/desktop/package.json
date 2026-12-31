@@ -1,0 +1,71 @@
+{
+  "name": "zonghen-desktop",
+  "version": "0.7.0",
+  "private": true,
+  "description": "自研的ai协同平台",
+  "main": "src/main.js",
+  "author": "纵横",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "selftest": "node ../../scripts/verify-desktop.js",
+    "pack": "electron-builder --win --config.electronDist=../../node_modules/electron/dist",
+    "pack:dir": "electron-builder --win --dir --config.electronDist=../../node_modules/electron/dist"
+  },
+  "build": {
+    "appId": "com.zonghen.desktop",
+    "productName": "纵横",
+    "copyright": "Copyright © 2026 纵横",
+    "asar": false,
+    "directories": {
+      "output": "../../dist",
+      "buildResources": "assets"
+    },
+    "files": [
+      "src/**/*",
+      "assets/**/*",
+      "package.json",
+      {
+        "from": "../daemon",
+        "to": "packages/daemon"
+      },
+      {
+        "from": "../gui",
+        "to": "packages/gui"
+      },
+      {
+        "from": "../core",
+        "to": "packages/core"
+      }
+    ],
+    "win": {
+      "icon": "assets/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "纵横",
+      "artifactName": "纵横-Setup-${version}.${ext}"
+    },
+    "portable": {
+      "artifactName": "纵横-Portable-${version}.${ext}"
+    }
+  }
+}
