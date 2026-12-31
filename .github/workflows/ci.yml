@@ -34,11 +34,15 @@ jobs:
       # 测试只跑 daemon 的 node 测试，不需要 electron 二进制，跳过可避免无谓下载与网络失败
       ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
     steps:
+      # 三个官方 action 固定在不可变提交上（refs/tags/v7 已用 git ls-remote 核实），避免版本被静默替换：
+      #   actions/checkout       refs/tags/v7 -> 3d3c42e5aac5ba805825da76410c181273ba90b1 (v7.0.1)
+      #   actions/setup-node     refs/tags/v7 -> 8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce (v7.2.0)
+      #   actions/upload-artifact refs/tags/v7 -> cf430e030ddbb5b0abf93d22962f4752f3646cd9 (v7.0.2)
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: ${{ matrix.node }}
           cache: npm
@@ -63,7 +67,7 @@ jobs:
 
       - name: Upload test report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ci-report-${{ matrix.os }}-node${{ matrix.node }}
           path: |

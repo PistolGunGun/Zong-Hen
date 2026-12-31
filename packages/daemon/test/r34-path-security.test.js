@@ -369,20 +369,21 @@ test('R34-P 目标文件不存在但父目录正常：按安全规则处理（�
   assertReadRejected(readViaContext(repo, 'src/new-file.js'));
 });
 
-test('R34-Q 路径大小写差异：不得误判越界（按平台真实语义断言）', () => {
+test('R34-Q 路径大小写差异：不得误判越界（按文件系统真实语义断言）', () => {
   const { repo } = mkRepo();
   const resolved = resolveWorkspacePath(repo, 'SRC/APP.JS');
-  // 断言的是「没有把它当成越界/符号链接逃逸」这件事本身，两个平台都必须成立；
-  // 只有「能不能命中真实文件」这一层取决于文件系统是否区分大小写。
+  // 断言的是「没有把它当成越界/符号链接逃逸」这件事本身，所有平台都必须成立。
   assert.notEqual(resolved.reason, PATH_REJECT.SYMLINK_OUTSIDE, '大小写差异不得被判定为越界');
   assert.notEqual(resolved.reason, PATH_REJECT.PATH_ESCAPE, '大小写差异不得被判定为路径逃逸');
-  if (process.platform === 'win32') {
-    // Windows 文件系统不区分大小写：同一文件必须正常放行
+  // 「大小写是否等价」是文件系统属性，不是平台属性：macOS 默认 APFS 同样不区分大小写，
+  // 所以这里现场探测而不是按 process.platform 分支，避免在 macOS 上断言错方向。
+  const caseInsensitive = fs.existsSync(path.join(repo, 'SRC', 'APP.JS'));
+  if (caseInsensitive) {
     assert.equal(resolved.ok, true);
-    assert.equal(resolved.exists, true, 'Windows 下应当命中真实文件');
+    assert.equal(resolved.exists, true, '大小写不敏感的文件系统上应当命中真实文件');
     assertReadAllowed(readViaContext(repo, 'SRC/APP.JS'));
   } else {
-    // POSIX 区分大小写：这是「父级结构不存在」，既不是越界也不是安全放行，
+    // 区分大小写的文件系统：这是「父级结构不存在」，既不是越界也不是安全放行，
     // 必须明确失败（PARENT_MISSING），不能读不到内容还返回 ok。
     assert.equal(resolved.ok, false);
     assert.equal(resolved.reason, PATH_REJECT.PARENT_MISSING);
