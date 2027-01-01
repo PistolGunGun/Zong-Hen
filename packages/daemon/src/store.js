@@ -210,121 +210,262 @@ function isPlainRecord(value) {
  */
 
 /**
- * R33-P2-3：路径内部可以包含括号、方括号、逗号、分号（都是合法文件名字符）。
- * token 只排除空白、引号与路径分隔符，边界改由「分隔符结构 + 末段形态 + 结束边界」三层判定，
- * 不再用字符黑名单截断 —— 否则含括号/逗号的路径只会脱敏前半段，后半段照样进诊断响应。
- */
-const PATH_TOKEN = String.raw`[^\s\\/'"\r\n]+`;
-/**
- * 路径段内的空格空隙：空格之后不能是新路径的起点（`\\`、`/`、`X:\`），
- * 否则 `open D:\a\b.jsonl and D:\c\d.jsonl failed` 会把两条路径连同中间的词吞成一段。
- */
-const PATH_GAP = String.raw`[ ]+(?!\\\\|[\\/]|[A-Za-z]:[\\/])`;
-/** 中间段：允许内部空格与合法标点，但必须由分隔符收尾，才认为「这段属于路径」 */
-const PATH_SEGMENT = String.raw`${PATH_TOKEN}(?:${PATH_GAP}${PATH_TOKEN})*`;
-/**
- * 末段·以扩展名收尾：普通描述不会以 `.jsonl` 这类扩展名结尾，
- * 因此允许含空格与标点（`file (1).jsonl`、`data file.jsonl`）。
- */
-const PATH_TAIL_EXT = String.raw`(?:${PATH_TOKEN}(?:${PATH_GAP}${PATH_TOKEN})+\.[A-Za-z0-9]{1,12}|${PATH_TOKEN}\.[A-Za-z0-9]{1,12})`;
-/**
- * R33-P2-3（第三次修复）：末段内部合法标点的三种「明确闭合」形态。
- * 只有标点成对出现（`report(final)`、`report[backup]`）或用逗号/分号把多个名字连成一个名字
- * （`report,secret`）时，才判定标点属于路径；标点之后若是空格，说明它是句子标点，
- * 交给 PATH_TRAIL 原样输出（`report.jsonl, permission denied` → `<path>, permission denied`）。
- */
-const PATH_ATOM_CHAR = String.raw`[^\s\\/'"\r\n()\[\],;:]`;
-const PATH_TAIL_PAREN = String.raw`(?:${PATH_ATOM_CHAR}*\([^\s\\/'"]*\))`;
-const PATH_TAIL_BRACKET = String.raw`(?:${PATH_ATOM_CHAR}*\[[^\s\\/'"]*\])`;
-const PATH_TAIL_JOIN = String.raw`(?:${PATH_ATOM_CHAR}+(?:[,;:]${PATH_ATOM_CHAR}+)+)`;
-/**
- * 常见错误描述词：空格段命中这些词即判定为自然语言描述，不并入路径。
+ * R33-25（第二十一轮）：路径脱敏由「正则 + 描述词截断」改为「结构扫描 + 安全降级」。
  *
- * R33-24（第二十轮）在原表基础上补充 access / is / are / was / were / be / been / has / have / had。
- * 补充依据只有两类：本轮必须覆盖的错误文本形态（`access failed`、`is missing`、`was not found`），
- * 以及 Node 文件系统错误消息里固定的系动词与助动词。这不是通用英文词表 ——
- * `my`、`data`、`backup`、`folder`、`Project` 这类常见目录名刻意不进表，
- * 否则合法目录名会被当成描述词截断，路径后半段反而漏出去。
+ * 旧策略的根本缺陷是把英文描述词表当成路径结束判据：合法目录名只要与描述词同名
+ * （`D:\data\my error`、`D:\data\my file`、`D:\data\my and folder`），就会被判成句子边界，
+ * 路径提前收尾，后半段原样进诊断响应；同时还有固定的空格段上限（3 段），更长的路径同样残留。
+ * 继续扩充词表只是把缺陷推给下一个词，收敛不了。
+ *
+ * 新策略两步，都不依赖词表：
+ *
+ * ① 结构扫描（决定路径范围的上界，安全优先）
+ *    - 起点只认结构信号：`X:\`、`X:/`、`\\host`、`/`、`./`、`../`、`file://`；
+ *    - 从起点逐字符往后走，空格、括号、方括号、逗号、冒号都是合法文件名的一部分；
+ *    - 只在明确的句子边界停下：引号/换行、未配对的 `)` `]` `}`、`,` `;` `:` `.` 后紧跟空格或串尾，
+ *      以及「空格之后出现新的路径起点」。
+ *    扫描得到的是路径**可能的最长范围**：宁可多吞，也不让路径片段落在外面。
+ *
+ * ② 尾部描述裁剪（在①的范围内做可读性优化，条件不满足就放弃）
+ *    - 只有路径尾部是「两个及以上连续描述词」时，才把这段还给文本；
+ *    - 单个描述词一律不裁 —— `D:\data\my error` 里 `error` 就是目录名的一部分，
+ *      裁掉它等于把路径留给诊断响应，这正是旧策略翻车的地方；
+ *    - 裁剪点必须落在合法路径末尾（不能停在裸分隔符上），否则放弃裁剪。
+ *
+ * 取舍写在明处：路径不泄露 > 诊断文本完整。被判为「可能属于路径」的内容一律脱敏，
+ * 代价是 `D:\data\my folder permission denied` 这类输入的描述会被一并吞掉。
  */
-const PATH_DESC_WORDS = String.raw`not|found|denied|permission|failed|failure|error|missing|invalid|unknown|refused|unavailable|exists|and|or|but|cannot|unable|already|locked|timeout|directory|file|too|many|because|while|when|expected|actual|then|also|after|before|again|retry|aborted|access|is|are|was|were|be|been|has|have|had`;
-/** 描述词负向前瞻：只有整词命中才算描述（`is` 不该命中 `island`），词后必须紧跟边界 */
-const PATH_TAIL_WORD = String.raw`(?!(?:${PATH_DESC_WORDS})(?=$|[\s,;:)\]'"{}]))`;
-/** 末段名字：允许体内出现标点，但末字符不得是句子标点（`,;:)]}.`），标点留给 PATH_TRAIL */
-const PATH_NAME_SEG = String.raw`(?:[^\s\\/'"\r\n]*[^\s\\/'"\r\n,;:)\]\.])`;
-/**
- * 末段·含空格但无扩展名（Windows / UNC）。
- *
- * R33-24（第二十轮）：原实现要求空格段的第一个字符不是小写字母，靠大小写区分「路径」与「自然语言」。
- * 这个前提不成立 —— Windows 文件系统允许目录名以任意大小写开头，于是
- * `D:\Users\alice\my folder` 只脱敏到 `my`，`folder` 直接进了诊断响应（`<path> folder`）。
- *
- * 现改为与 POSIX 末段同一套判据，不再看大小写：
- * - 空格段命中描述词（`permission`、`access`、`is`…）即停止并入，描述原样保留；
- * - 空格段之后紧跟路径分隔符，说明是下一段目录或下一条路径的起点，同样停止；
- * - 最多并入 3 个空格段：`D:\data\my big long folder` 这类三段以上英文目录名不会在中间被截断，
- *   而描述侧仍由描述词表兜住（`is missing`、`was not found`、`access failed` 均在第一个描述词处停止）。
- *
- * 能力边界：无引号、无扩展名的 Windows 路径与自然语言之间本就存在固有歧义。实测取舍是
- * 「宁可多并入，也不少并入」—— `D:\data\my folder backup` 会被整体当成路径（描述被并入），
- * 而 `D:\data\my folder extra words here` 在第三段之后收尾、尾部 `here` 仍会残留。
- * 两侧都无法做到同时正确，具体边界见本阶段报告「已知限制」。
- */
-const PATH_TAIL_SPACED = String.raw`(?:${PATH_TOKEN}(?:${PATH_GAP}${PATH_TAIL_WORD}${PATH_NAME_SEG}(?![ ]*[\\/])){1,3})`;
-/** 末段·裸名：最后一个字符不能是结束标点，标点留给 PATH_TRAIL 原样输出 */
-const PATH_TAIL_BARE = String.raw`(?:[^\s\\/'"\r\n,;:)\]]*[^\s\\/'"\r\n,;:)\]\.])`;
-/** 路径之后的结束标点：属于句子而不属于路径，替换时原样保留 */
-const PATH_TRAIL = String.raw`[,;:)\].]*`;
-/** 路径结束边界：空白、引号、括号、逗号分号冒号句号或串尾 */
-const PATH_END = String.raw`(?=$|[\s'"()\[\]{},;.:])`;
-/** Windows / UNC / 相对路径的末段：按「扩展名 → 成对标点 → 逗号分号连接 → 空格段 → 裸名」依次尝试 */
-const PATH_TAIL_WIN = String.raw`(?:${PATH_TAIL_EXT}|${PATH_TAIL_PAREN}|${PATH_TAIL_BRACKET}|${PATH_TAIL_JOIN}|${PATH_TAIL_SPACED}|${PATH_TAIL_BARE})`;
-/**
- * R33-P2-4（第三次修复）：POSIX 末段的连续空格段。
- * 第 1 个空格段无条件并入（`/report backup`、`/tmp/project backup`、`/My Folder`），
- * 但其后若紧跟路径分隔符说明下一条路径要开始，就停止并入（`/root and /home/...` 中的 `and`）。
- * 空格段若命中常见错误描述词（`permission`、`denied`、`failed`、`and`…），判定为自然语言描述并停止并入，
- * 因此 `/tmp/My Project permission denied` 只脱敏到 `My Project`，`permission denied` 原样保留。
- * 短段（`/tmp/a b c`）、大写段、含标点段（`final.json`、`(old)`、`[backup]`）照常并入。
- *
- * R33-24：描述词表与 PATH_NAME_SEG 已上移到 PATH_TAIL_SPACED 之前 —— Windows / UNC 末段
- * 与 POSIX 末段现在共用同一份边界判据，不再各自维护一套。
- */
-const PATH_TAIL_FIRST_SEG = String.raw`(?:${PATH_GAP}${PATH_TAIL_WORD}${PATH_NAME_SEG}(?![ ]*[\\/]))`;
-const PATH_TAIL_MORE_SEG = String.raw`(?:${PATH_GAP}${PATH_TAIL_WORD}${PATH_NAME_SEG}(?![ ]*[\\/]))`;
-const PATH_TAIL_POSIX_SEG = String.raw`${PATH_TAIL_FIRST_SEG}?${PATH_TAIL_MORE_SEG}{0,2}`;
-const PATH_TAIL_POSIX = String.raw`(?:${PATH_TAIL_EXT}|${PATH_TAIL_PAREN}|${PATH_TAIL_BRACKET}|${PATH_TAIL_JOIN}|${PATH_NAME_SEG}${PATH_TAIL_POSIX_SEG})`;
 
 /** 引号包裹的内容（单引号或双引号），用于整体判定与整体替换 */
 const RE_QUOTED = /'([^'\r\n]*)'|"([^"\r\n]*)"/g;
-/** file:// 与 file:/// 形式：前缀和路径主体一起替换，避免留下 `fil<path>` 这种残形 */
-const RE_FILE_URL = new RegExp(
-  String.raw`\bfile:\/{2,3}(?:[A-Za-z]:[\\/](?:${PATH_SEGMENT}[\\/])*${PATH_TAIL_WIN}|(?:${PATH_SEGMENT}\/)*${PATH_TAIL_POSIX})(${PATH_TRAIL})${PATH_END}`,
-  'gi',
-);
-/** UNC：`\\host\share\...`，host 段不含分隔符，其后允许含空格的共享名与子目录 */
-const RE_UNC = new RegExp(
-  String.raw`\\\\${PATH_TOKEN}[\\/](?:${PATH_SEGMENT}[\\/])*${PATH_TAIL_WIN}(${PATH_TRAIL})${PATH_END}`,
-  'g',
-);
-/** Windows 盘符：要求 `X:` 后紧跟分隔符，且前面不是字母数字（排除 `file:` 之类的冒号词） */
-const RE_DRIVE = new RegExp(
-  String.raw`(?<![A-Za-z0-9])[A-Za-z]:[\\/](?:${PATH_SEGMENT}[\\/])*${PATH_TAIL_WIN}(${PATH_TRAIL})${PATH_END}`,
-  'g',
-);
-/** 相对路径：`../` 与 `./` 开头，只有带分隔符时才判定为路径 */
-const RE_RELATIVE = new RegExp(
-  String.raw`(?<![\w\\])\.\.?[\\/](?:${PATH_SEGMENT}[\\/])*${PATH_TAIL_WIN}(${PATH_TRAIL})${PATH_END}`,
-  'g',
-);
+
 /**
- * POSIX 绝对路径（R33-P2-4）：
- * ① 多级 + 末段（末段可含空格）；② 单级 `/root`、`/tmp`；③ 以分隔符结尾的目录 `/root/`。
- * 前置 `(?<![\w.:\/])` 同时挡住 URL（`//host/path`）与 `application/json` 这类词内斜杠。
+ * 描述词集合：只服务于第②步的尾部裁剪，不参与任何边界判断。
+ * 表内词可以是合法目录名，所以只有连续出现两个以上时才当作自然语言描述。
  */
-const RE_POSIX = new RegExp(
-  String.raw`(?<![\w.:\/])(?:\/(?:${PATH_SEGMENT}\/)+${PATH_TAIL_POSIX}|\/${PATH_TAIL_POSIX}|(?:\/${PATH_SEGMENT}\/)+)(${PATH_TRAIL})${PATH_END}`,
-  'g',
-);
+const PATH_DESC_WORDS = new Set([
+  'not', 'found', 'denied', 'permission', 'failed', 'failure', 'error', 'missing',
+  'invalid', 'unknown', 'refused', 'unavailable', 'exists', 'and', 'or', 'but',
+  'cannot', 'unable', 'already', 'locked', 'timeout', 'directory', 'file', 'too',
+  'many', 'because', 'while', 'when', 'expected', 'actual', 'then', 'also', 'after',
+  'before', 'again', 'retry', 'aborted', 'access', 'is', 'are', 'was', 'were', 'be',
+  'been', 'has', 'have', 'had',
+]);
+
+/**
+ * 路径起点：只认结构，不认关键词。
+ * 前置 `(?<![\w.:\/])` 挡住 URL（`https://host/a/b`）与 MIME（`application/json`）里
+ * 不作为路径起点的斜杠；`file:` 单独一个分支，替换时连协议前缀一起吞掉。
+ */
+const RE_PATH_START = /(?<![\w.:\/])(?:file:\/{2,3}|\\\\|[A-Za-z]:[\\/]|\.\.?[\\/]|\/(?!\/))/gi;
+
+/**
+ * 多路径之间的连接词：只用于识别「两条路径中间的语法连接词」，
+ * `.../a.js and .../b.js` 里的 `and` 留给文本，不并入路径。
+ * 这是语法判定而非描述词截断：路径内部的 `and`（`D:\data\my and folder`）后面不接新路径起点，
+ * 照常并入路径，不会因为撞词表被截断。
+ */
+const PATH_JOIN_WORDS = new Set(['and', 'or', 'nor', 'but', 'then']);
+
+/**
+ * 下标 index 处是否是一条新路径的起点（判断「空格之后是不是下一条路径」）。
+ * URL 也算起点：`.../a.js and https://x/y` 里的 `and` 是连接词，URL 不是路径。
+ */
+function isPathStartAt(text, index) {
+  if (index >= text.length) return false;
+  if (text.startsWith('\\\\', index)) return true;
+  if (text[index] === '/') return true;
+  if (/^[A-Za-z]:[\\/]/.test(text.slice(index, index + 3))) return true;
+  if (text[index] === '.' && /^\.\.?[\\/]/.test(text.slice(index, index + 3))) return true;
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(text.slice(index, index + 48))) return true;
+  return false;
+}
+
+/**
+ * 逗号/分号/冒号之后（已经跟了空格）还有没有路径内部的分隔符。
+ * 有 → 标点属于文件名（`\\srv\share, old;team\a.jsonl`）；没有 → 标点是句子标点。
+ * 遇到「空格之后的新路径起点」立即收手，`a.jsonl; /tmp/b` 里的分号不会被当成路径内标点。
+ */
+function hasSeparatorAhead(text, from) {
+  for (let i = from; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === "'" || ch === '"' || ch === '\n' || ch === '\r') return false;
+    if (ch === '\\' || ch === '/') {
+      const prev = text[i - 1];
+      if (i === from || prev === ' ' || prev === '\t') return false;
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 找到与 openIndex 处 `(` 配对的 `)`，找不到返回 -1（说明括号属于句子，不是文件名） */
+function findClosingParen(text, openIndex) {
+  let depth = 0;
+  for (let i = openIndex; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === "'" || ch === '"' || ch === '\n' || ch === '\r') return -1;
+    if (ch === '(') depth += 1;
+    else if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * 从 bodyStart 开始扫描路径主体，返回路径「可能结束」的位置。
+ *
+ * 边界只认结构：
+ * - 引号/换行、未配对的 `)` `]`、`,` `;` `:` `.` 之后紧跟空格或串尾；
+ * - 空格之后出现新的路径起点；
+ * - 末段已带扩展名时，其后的孤立词视为描述（`... d.jsonl failed`）——
+ *   这条依赖「扩展名」这个结构事实，不是靠词表猜；
+ * - 空格后的括号只有闭合后还接分隔符才算文件名（`(old)\ZongHen` 是路径，`(EACCES)` 是描述）。
+ * 识别不出的内容一律留在路径内，保证不把路径片段漏到诊断响应里。
+ */
+function scanPathBodyEnd(text, bodyStart) {
+  const length = text.length;
+  let index = bodyStart;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let hasExtension = false;
+  while (index < length) {
+    const ch = text[index];
+    if (ch === "'" || ch === '"' || ch === '\n' || ch === '\r') break;
+    if (ch === ' ' || ch === '\t') {
+      let next = index;
+      while (next < length && (text[next] === ' ' || text[next] === '\t')) next += 1;
+      if (next >= length) {
+        index = next;
+        break;
+      }
+      if (isPathStartAt(text, next)) break;
+      if (text[next] === '(') {
+        const close = findClosingParen(text, next);
+        if (close < 0) break;
+        // 闭合后路径还在延伸（`(1).jsonl`、`(old)\ZongHen`）才算文件名；闭合后是空白/标点就是描述
+        const afterParen = text[close + 1];
+        if (afterParen === undefined || afterParen === ' ' || afterParen === '\t'
+          || afterParen === ',' || afterParen === ';') break;
+        index = next;
+        continue;
+      }
+      let wordEnd = next;
+      while (wordEnd < length && text[wordEnd] !== ' ' && text[wordEnd] !== '\t'
+        && text[wordEnd] !== "'" && text[wordEnd] !== '"') wordEnd += 1;
+      const word = text.slice(next, wordEnd);
+      // 词尾紧跟分隔符：是含空格的目录名（`My Projects\src`），属于路径
+      if (text[wordEnd] === '\\' || text[wordEnd] === '/') {
+        index = next;
+        continue;
+      }
+      // 末段已带扩展名，后面又出现不接分隔符的孤立词：是描述，还给文本
+      if (hasExtension) break;
+      // 两条路径中间的连接词（`a.js and D:\b.js`）：留给文本
+      if (PATH_JOIN_WORDS.has(word.toLowerCase())) {
+        let afterWord = wordEnd;
+        while (afterWord < length && (text[afterWord] === ' ' || text[afterWord] === '\t')) afterWord += 1;
+        if (afterWord > wordEnd && afterWord < length && isPathStartAt(text, afterWord)) break;
+      }
+      index = next;
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth += 1;
+      index += 1;
+      continue;
+    }
+    if (ch === ')') {
+      if (parenDepth === 0) break;
+      parenDepth -= 1;
+      index += 1;
+      continue;
+    }
+    if (ch === '[') {
+      bracketDepth += 1;
+      index += 1;
+      continue;
+    }
+    if (ch === ']') {
+      if (bracketDepth === 0) break;
+      bracketDepth -= 1;
+      index += 1;
+      continue;
+    }
+    if (ch === ',' || ch === ';' || ch === ':' || ch === '}') {
+      const next = index + 1;
+      if (next >= length || text[next] === ' ' || text[next] === '\t') {
+        if (!hasSeparatorAhead(text, next)) break;
+      }
+    } else if (ch === '.') {
+      const next = index + 1;
+      if (next >= length || text[next] === ' ' || text[next] === '\t') break;
+      hasExtension = true;
+    } else if (ch === '\\' || ch === '/') {
+      hasExtension = false;
+    }
+    index += 1;
+  }
+  return index;
+}
+
+/**
+ * 尾部描述裁剪：路径尾部是「两个及以上连续描述词」时把它们还给文本。
+ * 单个描述词不裁（它可能本来就是目录名）；裁剪点不合法就放弃裁剪。
+ */
+function trimTrailingDescription(text, start, end) {
+  let cut = end;
+  let words = 0;
+  let cursor = end;
+  for (;;) {
+    while (cursor > start && (text[cursor - 1] === ' ' || text[cursor - 1] === '\t')) cursor -= 1;
+    if (cursor <= start) break;
+    let wordStart = cursor;
+    while (wordStart > start
+      && text[wordStart - 1] !== ' ' && text[wordStart - 1] !== '\t'
+      && text[wordStart - 1] !== '\\' && text[wordStart - 1] !== '/') wordStart -= 1;
+    const word = text.slice(wordStart, cursor);
+    if (!word || !PATH_DESC_WORDS.has(word.toLowerCase())) break;
+    words += 1;
+    cut = wordStart - 1;
+    if (cut <= start) return end;
+    cursor = cut;
+  }
+  if (words < 2) return end;
+  const last = text[cut - 1];
+  if (last === '\\' || last === '/' || last === ' ' || last === '\t') return end;
+  return cut;
+}
+
+/** 逐条定位路径并替换成 `<path>`：结构扫描定范围，尾部描述裁剪做可读性优化 */
+function redactPaths(text) {
+  let output = '';
+  let cursor = 0;
+  RE_PATH_START.lastIndex = 0;
+  let match = RE_PATH_START.exec(text);
+  while (match !== null) {
+    const start = match.index;
+    if (start < cursor) {
+      match = RE_PATH_START.exec(text);
+      continue;
+    }
+    const bodyStart = start + match[0].length;
+    const rawEnd = scanPathBodyEnd(text, bodyStart);
+    const end = trimTrailingDescription(text, start, rawEnd);
+    if (end <= bodyStart) {
+      match = RE_PATH_START.exec(text);
+      continue;
+    }
+    output += `${text.slice(cursor, start)}<path>`;
+    cursor = end;
+    RE_PATH_START.lastIndex = end;
+    match = RE_PATH_START.exec(text);
+  }
+  output += text.slice(cursor);
+  return output;
+}
 
 /**
  * 引号里的内容是否整体是文件系统路径。
@@ -349,15 +490,8 @@ function sanitizeErrorMessage(message) {
   text = text.replace(RE_QUOTED, (whole, single, double) =>
     looksLikeFilesystemPath(single ?? double ?? '') ? '<path>' : whole,
   );
-  // 路径本体换成 <path>，路径之外的结束标点（逗号、分号、右括号、句号）原样还回去
-  const redact = (whole, trail) => `<path>${trail ?? ''}`;
-  text = text.replace(RE_FILE_URL, redact);
-  text = text.replace(RE_UNC, redact);
-  text = text.replace(RE_DRIVE, redact);
-  text = text.replace(RE_RELATIVE, redact);
-  text = text.replace(RE_POSIX, redact);
-  // 兜底：顺序替换后可能残留的「盘符 + 分隔符」片段（例如被引号截断的半段）再收一次，同样不吃尾标点
-  text = text.replace(/(?<![A-Za-z0-9])[A-Za-z]:[\\/](?:[^\s'"()\[\],;]*[^\s'"()\[\],;.])?/g, '<path>');
+  // 结构扫描 + 尾部描述裁剪，边界判据与取舍见 redactPaths 上方说明
+  text = redactPaths(text);
   return text.length > 200 ? `${text.slice(0, 200)}…` : text;
 }
 

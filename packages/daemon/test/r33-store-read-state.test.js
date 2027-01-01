@@ -1812,9 +1812,13 @@ test('R33-24-D 小写空格路径后接 access failed：描述保留', () => {
   assert.equal(message, '<path> access failed', `access 必须按描述词处理：${message}`);
 });
 
-test('R33-24-E 小写空格路径后接 error：描述保留', () => {
+test('R33-24-E 小写空格路径后接 error：整段安全降级', () => {
+  // R33-25 收敛：`D:\data\my folder error` 与 `D:\data\my error` 在结构上完全同形 ——
+  // 都是「无扩展名空格路径 + 单个描述词」，靠词表断开就等于承认 `error` 一定是描述，
+  // 而 `D:\data\my error` 里它恰恰是目录名（第二十一轮 A 组的泄露事故）。
+  // 单描述词一律不裁，宁可让描述被吞，也不允许路径残段留在诊断响应里。
   const message = probeReadErrorMessage('D:\\data\\my folder error', 'r24e');
-  assert.equal(message, '<path> error', `error 必须按描述词处理：${message}`);
+  assert.equal(message, '<path>', `单描述词不得作为截断依据：${message}`);
 });
 
 test('R33-24-F 空格目录下多级文件路径：整条路径脱敏', () => {
@@ -1911,4 +1915,215 @@ test('R33-24 加固：连续调用结果稳定', () => {
   const second = probeReadErrorMessage(raw, 'r24x6');
   assert.equal(first, second, `同一输入连续两次结果必须一致：${first} vs ${second}`);
   assert.equal(first, '<path> access failed', `稳定结果必须是脱敏后的形态：${first}`);
+});
+
+/* ===================== R33-25：绝对路径残留的结构化收敛（第二十一轮定向修复） =====================
+ * 第二十轮靠「描述词黑名单 + 固定 3 段上限」收边界，两类残留同时存在：
+ * ① 合法目录名撞上描述词 —— `D:\data\my error` 输出 `<path> error`，`error` 是目录名不是描述；
+ * ② 空格段超过 3 段 —— `D:\data\my folder extra words here` 输出 `<path> here`。
+ * 本轮改为「结构扫描定上界 + 尾部描述裁剪」：词表不再是边界判据，段数没有上限。
+ * 以下用例全部经 Store.readDiagnostics() → 错误消息处理 → sanitizeErrorMessage() 真实调用链。
+ */
+
+/** 只取脱敏后的 errorMessage；反例需要保留 URL / 普通文本，因此不做绝对路径整体断言 */
+function probeSanitizedMessage(rawMessage, tag) {
+  const dir = mkTmp(tag);
+  try {
+    const broken = withReadErrorContaining(rawMessage, () => new Store(dir));
+    const diag = broken.readDiagnostics();
+    return String(diag.files.findings.errorMessage || '');
+  } finally {
+    rmTmp(dir);
+  }
+}
+
+/**
+ * [编号, 原始消息, 期望结果, 不得残留的片段]
+ * 期望值写精确串：安全用例要求路径整段消失，可读性用例要求描述原样保留，反例要求一字不改。
+ */
+const R33_25_EXPECTATIONS = [
+  // ---- Windows：描述词同名目录 + 超长空格段 ----
+  ['R33-25-A', 'D:\\data\\my error', '<path>', ['my error', 'data']],
+  ['R33-25-B', 'D:\\data\\my file', '<path>', ['my file', 'data']],
+  ['R33-25-C', 'D:\\data\\my directory', '<path>', ['my directory', 'data']],
+  ['R33-25-D', 'D:\\data\\my and folder', '<path>', ['my and folder', 'data']],
+  ['R33-25-E', 'D:\\data\\error report', '<path>', ['error report', 'data']],
+  ['R33-25-F', 'D:\\data\\file system', '<path>', ['file system', 'data']],
+  ['R33-25-G', 'D:\\data\\directory backup', '<path>', ['directory backup', 'data']],
+  ['R33-25-H', 'D:\\data\\my folder extra words here', '<path>', ['extra words here', 'my folder']],
+  ['R33-25-I', 'D:\\data\\my big long folder', '<path>', ['big long folder', 'my big']],
+  ['R33-25-J', 'D:\\Users\\Administrator\\Desktop\\My Projects\\ZongHen', '<path>',
+    ['My Projects', 'ZongHen', 'Administrator']],
+  ['R33-25-K', 'D:\\data\\My Folder\\src\\index.js', '<path>', ['My Folder', 'index.js']],
+  ['R33-25-L', 'D:\\data\\my folder permission denied', '<path> permission denied', ['my folder', 'data']],
+  ['R33-25-M', 'D:\\data\\my folder access failed', '<path> access failed', ['my folder', 'data']],
+  ['R33-25-N', 'D:\\data\\my folder was not found', '<path> was not found', ['my folder', 'data']],
+  ['R33-25-O', 'D:\\data\\my folder is missing', '<path> is missing', ['my folder', 'data']],
+  // ---- UNC ----
+  ['R33-25-P', '\\\\server\\my share\\my error\\file.jsonl', '<path>',
+    ['my share', 'file.jsonl', 'server']],
+  ['R33-25-Q', '\\\\server\\permission denied\\my folder\\app.js', '<path>',
+    ['permission denied', 'my folder', 'app.js']],
+  ['R33-25-R', '\\\\nas01\\backup and archive\\project data\\report.json', '<path>',
+    ['backup and archive', 'project data', 'report.json']],
+  ['R33-25-S', '\\\\server\\My Projects\\ZongHen', '<path>', ['My Projects', 'ZongHen']],
+  // ---- POSIX ----
+  ['R33-25-T', '/tmp/my error', '<path>', ['my error']],
+  ['R33-25-U', '/home/my file/project', '<path>', ['my file', 'project']],
+  ['R33-25-V', '/var/data/directory backup', '<path>', ['directory backup']],
+  ['R33-25-W', '/tmp/my folder extra words here', '<path>', ['extra words here', 'my folder']],
+  ['R33-25-X', '/home/user/My Projects/ZongHen', '<path>', ['My Projects', 'ZongHen']],
+  ['R33-25-Y', '/tmp/a b c d e f/report.json', '<path>', ['a b c d e f', 'report.json']],
+  // ---- 路径内部合法标点 ----
+  ['R33-25-Z1', 'D:\\data\\report(final)', '<path>', ['report', 'final']],
+  ['R33-25-Z2', 'D:\\data\\report[final]', '<path>', ['report', 'final']],
+  ['R33-25-Z3', 'D:\\data\\report,secret', '<path>', ['report', 'secret']],
+  ['R33-25-Z4', 'D:\\data\\report;secret', '<path>', ['report', 'secret']],
+  ['R33-25-Z5', 'D:\\data\\report:secret', '<path>', ['report', 'secret']],
+  ['R33-25-Z6', '/tmp/report(final)', '<path>', ['report', 'final']],
+  ['R33-25-Z7', '/tmp/report[final]', '<path>', ['report', 'final']],
+  // ---- 多路径：连接词保留，每条路径分别脱敏 ----
+  ['R33-25-Z8', 'open D:\\Alpha Beta\\src\\a.js and D:\\Gamma Delta\\b.js failed',
+    'open <path> and <path> failed', ['Alpha Beta', 'Gamma Delta', 'a.js', 'b.js']],
+  ['R33-25-Z9', 'Failed to read /tmp/my folder and /home/another error',
+    'Failed to read <path> and <path>', ['my folder', 'another error']],
+  ['R33-25-Z10', 'D:\\data\\my error; /tmp/my file; \\\\server\\my share\\report.json',
+    '<path>; <path>; <path>', ['my error', 'my file', 'my share', 'report.json']],
+  // ---- 普通文本 / URL / MIME 反例：不得误伤 ----
+  ['R33-25-X1', 'The folder permission was denied', 'The folder permission was denied', ['<path>']],
+  ['R33-25-X2', 'The file is in my folder', 'The file is in my folder', ['<path>']],
+  ['R33-25-X3', 'file format is invalid', 'file format is invalid', ['<path>']],
+  ['R33-25-X4', 'application/json', 'application/json', ['<path>']],
+  ['R33-25-X5', 'https://example.com/a/b', 'https://example.com/a/b', ['<path>']],
+  ['R33-25-X6', 'http://localhost:43117/health', 'http://localhost:43117/health', ['<path>']],
+  ['R33-25-X7', 'D: drive information is unavailable', 'D: drive information is unavailable', ['<path>']],
+  ['R33-25-X8', 'The directory is missing', 'The directory is missing', ['<path>']],
+  ['R33-25-X9', 'The error was not found', 'The error was not found', ['<path>']],
+];
+
+test('R33-25 路径残留收敛：Windows / UNC / POSIX / 标点 / 多路径 / 反例', () => {
+  let index = 0;
+  for (const [id, raw, expected, forbidden] of R33_25_EXPECTATIONS) {
+    index += 1;
+    const message = probeSanitizedMessage(raw, `r25p${index}`);
+    assert.equal(message, expected, `${id} 脱敏结果不符：${raw} → ${message}`);
+    for (const piece of forbidden) {
+      assert.ok(!message.includes(piece), `${id} 不得残留「${piece}」：${message}`);
+    }
+  }
+});
+
+/* ===================== R33-SEC：独立安全测试集 =====================
+ * 判定标准不是「出现了 <path>」，而是「原始路径片段彻底消失」。
+ * 每一条都直接检查最终诊断对象（含所有字段）里没有任何一段原文。
+ */
+
+/** 断言整份诊断对象里不含这些片段 */
+function assertNoFragments(diag, fragments, label) {
+  const text = JSON.stringify(diag);
+  for (const fragment of fragments) {
+    assert.ok(!text.includes(fragment), `${label}：诊断不得包含片段「${fragment}」`);
+  }
+}
+
+/** 让 Store 读取失败并返回整份诊断对象，供安全断言使用 */
+function probeDiagnosticsWithMessage(rawMessage, tag) {
+  const dir = mkTmp(tag);
+  try {
+    const broken = withReadErrorContaining(rawMessage, () => new Store(dir));
+    return { diag: broken.readDiagnostics(), dir };
+  } finally {
+    rmTmp(dir);
+  }
+}
+
+test('R33-SEC-01 描述词同名目录：整条路径从诊断对象中消失', () => {
+  for (const [tag, raw, fragments] of [
+    ['sec01a', 'D:\\data\\my error', ['my error', 'D:\\data\\my']],
+    ['sec01b', 'D:\\data\\my file', ['my file', 'D:\\data\\my']],
+    ['sec01c', 'D:\\data\\my and folder', ['my and folder']],
+    ['sec01d', '/tmp/my error', ['my error']],
+  ]) {
+    const { diag } = probeDiagnosticsWithMessage(raw, tag);
+    assertNoFragments(diag, fragments, tag);
+    assert.equal(diag.files.findings.errorMessage, '<path>', `${tag}：必须整体降级为占位符`);
+  }
+});
+
+test('R33-SEC-02 超长空格段：不存在段数上限，尾段不得漏出', () => {
+  const { diag } = probeDiagnosticsWithMessage('D:\\data\\my folder extra words here', 'sec02a');
+  assertNoFragments(diag, ['extra words here', 'my folder', 'D:\\data'], 'sec02a');
+  assert.equal(diag.files.findings.errorMessage, '<path>', 'sec02a：必须整体降级为占位符');
+
+  const long = probeDiagnosticsWithMessage('D:\\a\\b c\\d e f\\g h i j\\k l m n o\\p q r s t\\u.jsonl', 'sec02b');
+  assertNoFragments(long.diag, ['k l m n o', 'p q r s t', 'u.jsonl'], 'sec02b');
+});
+
+test('R33-SEC-03 UNC 共享名与目录段全部消失', () => {
+  const { diag } = probeDiagnosticsWithMessage('\\\\server\\my share\\my error\\file.jsonl', 'sec03a');
+  assertNoFragments(diag, ['server', 'my share', 'my error', 'file.jsonl'], 'sec03a');
+  assert.equal(diag.files.findings.errorMessage, '<path>', 'sec03a：必须整体降级为占位符');
+});
+
+test('R33-SEC-04 多路径混合：每一条都被脱敏，连接词保留', () => {
+  const { diag } = probeDiagnosticsWithMessage(
+    'D:\\data\\my error; /tmp/my file; \\\\server\\my share\\report.json',
+    'sec04',
+  );
+  assertNoFragments(diag, ['my error', 'my file', 'my share', 'report.json'], 'sec04');
+  assert.equal(diag.files.findings.errorMessage, '<path>; <path>; <path>', 'sec04：三条路径都必须脱敏');
+});
+
+test('R33-SEC-05 深层路径：任意一层都不得残留', () => {
+  const depth = 24;
+  const segments = Array.from({ length: depth }, (_, i) => `seg${i}`);
+  const raw = `D:\\${segments.join('\\')}\\tail file.jsonl`;
+  const { diag } = probeDiagnosticsWithMessage(raw, 'sec05');
+  assertNoFragments(diag, ['seg23', 'seg12', 'tail file.jsonl'], 'sec05');
+  assert.equal(diag.files.findings.errorMessage, '<path>', 'sec05：深层路径必须整体降级为占位符');
+});
+
+test('R33-SEC-06 边界无法判定时安全降级：宁吞描述不漏路径', () => {
+  // 末尾是单个描述词、无引号无扩展名，结构上无法证明它是句子的一部分 —— 一并脱敏
+  const single = probeReadErrorMessage('D:\\data\\my folder error', 'sec06a');
+  assert.equal(single, '<path>', `sec06a：边界不明时必须整段降级：${single}`);
+
+  // 尾部是两个以上描述词，才把描述还给文本
+  const double = probeReadErrorMessage('D:\\data\\my folder permission denied', 'sec06b');
+  assert.equal(double, '<path> permission denied', `sec06b：连续描述词可以保留：${double}`);
+});
+
+test('R33-SEC-07 描述原文不得出现在诊断其他字段里', () => {
+  const { diag } = probeDiagnosticsWithMessage('D:\\data\\my error', 'sec07');
+  const serialized = JSON.stringify(diag);
+  assert.ok(!serialized.includes('D:\\\\data\\\\my'), `sec07：序列化后不得出现原路径：${serialized.slice(0, 200)}`);
+  assert.equal(diag.dataDir, '<path>', 'sec07：dataDir 必须保持占位符');
+  assert.equal(diag.files.findings.errorCode, 'EACCES', 'sec07：错误码必须保留');
+});
+
+/* ===================== R33-25 性能与稳定性 ===================== */
+
+test('R33-25-PERF 超长输入：耗时有界且尾段不泄漏', () => {
+  const segments = Array.from({ length: 200 }, (_, i) => `segment${i}`);
+  const raw = `D:\\${segments.join('\\')}\\deep file.jsonl`;
+  const startedAt = Date.now();
+  const message = probeSanitizedMessage(raw, 'r25perf1');
+  const cost = Date.now() - startedAt;
+  assert.ok(cost < 3000, `超长路径处理耗时必须可控：${cost}ms`);
+  assert.equal(message, '<path>', '超长路径必须整体降级为占位符');
+  assert.ok(!message.includes('segment199'), `尾段不得残留：${message.slice(0, 100)}`);
+});
+
+test('R33-25-PERF 多路径并列：逐条脱敏且连接词保留', () => {
+  const raw = 'open D:\\p1\\a.js and D:\\p2\\b.js and /tmp/p3/c.js and \\\\srv\\share\\d.js';
+  const message = probeSanitizedMessage(raw, 'r25perf2');
+  assert.equal(message, 'open <path> and <path> and <path> and <path>', `逐条脱敏不符：${message}`);
+});
+
+test('R33-25-STABLE 连续调用无状态残留', () => {
+  const raw = 'D:\\data\\my error';
+  const first = probeSanitizedMessage(raw, 'r25st1');
+  const second = probeSanitizedMessage(raw, 'r25st2');
+  assert.equal(first, second, `同一输入连续两次结果必须一致：${first} vs ${second}`);
+  assert.equal(first, '<path>', `结果必须是脱敏形态：${first}`);
 });
