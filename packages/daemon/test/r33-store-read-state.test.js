@@ -1404,9 +1404,11 @@ test('R33-20-J 路径后跟逗号及错误描述：路径脱敏，描述保留',
   assert.equal(message, 'open <path>, permission denied', `逗号属于句子而不是路径：${message}`);
 });
 
-test('R33-20-K 路径后跟括号描述：路径脱敏，描述保留', () => {
+test('R33-20-K 路径后跟括号段：整段并入路径，括号内文字不得残留', () => {
   const message = probeReadErrorMessage('open D:\\a\\b.jsonl (EACCES)', 'r20k');
-  assert.equal(message, 'open <path> (EACCES)', `括号描述必须保留：${message}`);
+  assert.equal(message, 'open <path>', `有歧义的括号段必须并入路径：${message}`);
+  assert.ok(!message.includes('EACCES'), `括号内文字不得残留：${message}`);
+  assert.ok(!message.includes('b.jsonl'), `文件名不得残留：${message}`);
 });
 
 test('R33-20-L 同一消息存在多条标点路径：全部脱敏', () => {
@@ -1616,12 +1618,16 @@ test('R33-22-K 有扩展名路径后的句尾逗号：标点与描述都保留',
   assert.equal(message, '<path>, permission denied', `句尾逗号属于句子：${message}`);
 });
 
-test('R33-22-L 有扩展名路径后的括号与方括号描述：描述都保留', () => {
+test('R33-22-L 有扩展名路径后的括号与方括号段：无法证明路径已结束，整段并入路径', () => {
   const paren = probeReadErrorMessage('D:\\Projects\\report.jsonl (permission denied)', 'r22l1');
-  assert.equal(paren, '<path> (permission denied)', `括号描述必须保留：${paren}`);
+  assert.equal(paren, '<path>', `括号段必须并入路径：${paren}`);
+  assert.ok(!paren.includes('report.jsonl'), `文件名不得残留：${paren}`);
+  assert.ok(!paren.includes('permission denied'), `括号内文字不得残留：${paren}`);
 
   const bracket = probeReadErrorMessage('D:\\Projects\\report.jsonl [permission denied]', 'r22l2');
-  assert.equal(bracket, '<path> [permission denied]', `方括号描述必须保留：${bracket}`);
+  assert.equal(bracket, '<path>', `方括号段必须并入路径：${bracket}`);
+  assert.ok(!bracket.includes('report.jsonl'), `文件名不得残留：${bracket}`);
+  assert.ok(!bracket.includes('permission denied'), `方括号内文字不得残留：${bracket}`);
 });
 
 test('R33-22-M 多路径与连续标点：逐条脱敏且连接符保留', () => {
@@ -2237,10 +2243,11 @@ test('R33-23-R01~R15 空格后的括号/方括号路径段：完整脱敏且不�
   }
 });
 
-test('R33-23-R16 带扩展名路径后的括号描述仍按描述保留（结构边界未被破坏）', () => {
+test('R33-23-R16 带扩展名路径后的括号段并入路径（扩展名不足以证明路径结束）', () => {
   const message = probeSanitizedMessage('open D:\\data\\report.jsonl (EACCES)', 'r23p16');
-  assert.equal(message, 'open <path> (EACCES)', `扩展名后的括号描述必须保留：${message}`);
+  assert.equal(message, 'open <path>', `括号段必须并入路径：${message}`);
   assert.ok(!message.includes('report.jsonl'), `文件名不得残留：${message}`);
+  assert.ok(!message.includes('EACCES'), `括号内文字不得残留：${message}`);
 });
 
 /* ===================== R33-22-SEC：普通文本 / URL / MIME 反例 =====================
@@ -2323,4 +2330,153 @@ test('R33-23-PERF 超长与异常输入：耗时有界、不崩溃、尾段不�
   }
   assert.equal(report.length, cases.length, '性能用例数量必须完整');
   console.log(`R33-23-PERF 明细：${report.join(' | ')}`);
+});
+/* ===================== R33-23-X：扩展名后圆括号与方括号路径段（第二十三轮） =====================
+ * 第二十二轮把「末段已带扩展名 + 括号能闭合 + 闭合后即边界」当成路径结束的结构证据，
+ * 但 `D:\data\report.json (final)` 三条全占，它同样可以是完整文件名；
+ * 方括号分支则在 `hasExtension` 处提前收手，`report.json [backup]` 直接漏出 `[backup]`。
+ * 本轮删除该推断：括号族段默认属于路径名，分组内的空格、标点、扩展名都不构成边界。
+ * 以下用例全部经 Store.readDiagnostics() → sanitizeErrorMessage() → redactPaths() 真实调用链。
+ */
+
+/** 取括号/方括号内部的文字，用于断言「括号内容不得残留在诊断里」 */
+function bracketInnerSegments(raw) {
+  const segments = [];
+  const pattern = /[\(\[]([^\)\]]*)[\)\]]/g;
+  let found = pattern.exec(raw);
+  while (found !== null) {
+    const inner = found[1].trim();
+    if (inner) segments.push(inner);
+    found = pattern.exec(raw);
+  }
+  return segments;
+}
+
+/**
+ * [编号, 原始消息, 期望输出, 额外不得残留的片段]
+ * 期望输出写精确串：括号族段一律并入路径，句尾标点与分组外的独立描述原样保留。
+ */
+const R33_23_X_EXPECTATIONS = [
+  // ---- 圆括号：扩展名不足以证明路径结束（R33-22-01）----
+  ['R33-23-X01', 'D:\\data\\report.json (final)', '<path>', ['report.json', 'data']],
+  ['R33-23-X02', 'D:\\data\\report.json (old version)', '<path>', ['report.json', 'old version']],
+  ['R33-23-X03', 'D:\\data\\report.json (EACCES)', '<path>', ['report.json', 'EACCES']],
+  ['R33-23-X04', 'D:\\data\\report.json (permission denied)', '<path>', ['report.json', 'denied']],
+  ['R33-23-X05', 'D:\\data\\release.tar.gz (backup)', '<path>', ['release.tar.gz', 'backup']],
+  ['R33-23-X06', 'D:\\data\\archive.zip (2026)', '<path>', ['archive.zip', '2026']],
+  ['R33-23-X07', 'D:\\data\\report.json (final version).bak', '<path>', ['report.json', 'version', '.bak']],
+  ['R33-23-X08', '/tmp/report.json (final)', '<path>', ['report.json', 'tmp']],
+  ['R33-23-X09', '/tmp/archive.tar.gz (old version)', '<path>', ['archive.tar.gz', 'old version']],
+  ['R33-23-X10', '\\\\server\\share\\report.json (backup)', '<path>', ['report.json', 'share']],
+  // ---- 方括号：不得在 hasExtension 处提前收手（R33-22-02）----
+  ['R33-23-X11', 'D:\\data\\report.json [backup]', '<path>', ['report.json', 'backup']],
+  ['R33-23-X12', 'D:\\data\\report.json [old version]', '<path>', ['report.json', 'old version']],
+  ['R33-23-X13', 'D:\\data\\report.json [permission denied]', '<path>', ['report.json', 'denied']],
+  ['R33-23-X14', 'D:\\data\\release.tar.gz [2026 archive]', '<path>', ['release.tar.gz', '2026 archive']],
+  ['R33-23-X15', 'D:\\data\\report.json [backup] extra', '<path> extra', ['report.json', 'backup']],
+  ['R33-23-X16', 'D:\\data\\report.json [backup]\\data.json', '<path>', ['report.json', 'backup']],
+  ['R33-23-X17', '/tmp/report.json [private data]', '<path>', ['report.json', 'private data']],
+  ['R33-23-X18', '/tmp/archive.zip [old version]', '<path>', ['archive.zip', 'old version']],
+  ['R33-23-X19', '\\\\server\\share\\report.json [archive]', '<path>', ['report.json', 'archive']],
+  // ---- 组合反例：括号与句尾标点、多条路径 ----
+  ['R33-23-X20', '(D:\\data\\report.json (final)) is locked', '(<path>) is locked', ['report.json', 'final']],
+  ['R33-23-X21', 'D:\\data\\report.json (final) access denied', '<path> access denied', ['report.json', 'final']],
+  ['R33-23-X22', 'D:\\data\\report.json [backup]; retry later', '<path>; retry later', ['report.json', 'backup']],
+  ['R33-23-X23', 'D:\\data\\a.json and D:\\backup\\b.json', '<path> and <path>', ['a.json', 'backup', 'b.json']],
+  // ---- 自造独立反例：本轮实现没有针对这些串写特例 ----
+  ['R33-23-X24', 'D:\\data\\a (b (c)) d.json', '<path>', ['d.json']],
+  ['R33-23-X25', 'D:\\data\\a [x [y]] z.json', '<path>', ['z.json']],
+  ['R33-23-X26', 'D:\\data\\a.json (unclosed', '<path>', ['a.json', 'unclosed']],
+  ['R33-23-X27', 'D:\\data\\a [unclosed', '<path>', ['unclosed']],
+  ['R33-23-X28', 'C:\\Users\\A B\\file name (v2) [final].json', '<path>', ['file name', '(v2)', '[final]']],
+  ['R33-23-X29', 'D:\\a.json (x) /tmp/b.json', '<path> <path>', ['a.json', 'b.json', 'tmp']],
+  ['R33-23-X30', 'D:\\data\\a.json (1) (2) (3) text', '<path> text', ['a.json', '(1)', '(2)']],
+  ['R33-23-X31', 'D:\\data\\a.json[backup] more', '<path> more', ['a.json[backup]', 'backup']],
+  ['R33-23-X32', 'D:\\\u6570\u636e\\\u62a5\u544a (\u6700\u7ec8).json', '<path>', ['\u62a5\u544a', '\u6700\u7ec8']],
+  ['R33-23-X33', 'D:\\data\\(x)\\a.json', '<path>', ['(x)', 'a.json']],
+  ['R33-23-X34', 'D:\\data\\a.json (EACCES) after', '<path> after', ['a.json', 'EACCES']],
+];
+
+test('R33-23-X 扩展名后括号族段：整段并入路径，括号内容零残留', () => {
+  let index = 0;
+  for (const [id, raw, expected, forbidden] of R33_23_X_EXPECTATIONS) {
+    index += 1;
+    const message = probeSanitizedMessage(raw, `r23x${index}`);
+    assert.equal(message, expected, `${id} 脱敏结果不符：${raw} → ${message}`);
+    for (const piece of forbidden) {
+      assert.ok(!message.includes(piece), `${id} 不得残留「${piece}」：${message}`);
+    }
+    for (const inner of bracketInnerSegments(raw)) {
+      assert.ok(!message.includes(inner), `${id} 括号内容不得残留「${inner}」：${message}`);
+    }
+  }
+  assert.equal(R33_23_X_EXPECTATIONS.length, 34, '本轮反例数量必须完整');
+});
+
+test('R33-23-XSEC 括号族修复不得误伤：URL、MIME、普通文本、多路径连接符', () => {
+  const keep = [
+    ['R33-23-XS1', 'https://example.com/private/data'],
+    ['R33-23-XS2', 'http://localhost:43117/health'],
+    ['R33-23-XS3', 'application/json'],
+    ['R33-23-XS4', 'text/plain'],
+    ['R33-23-XS5', 'the final report is ready'],
+    ['R33-23-XS6', 'permission denied'],
+    ['R33-23-XS7', 'see the note [1] here'],
+    ['R33-23-XS8', 'The report (final) is ready'],
+  ];
+  let index = 0;
+  for (const [id, raw] of keep) {
+    index += 1;
+    const message = probeSanitizedMessage(raw, `r23xs${index}`);
+    assert.equal(message, raw, `${id} 不得被替换：${raw} → ${message}`);
+    assert.ok(!message.includes('<path>'), `${id} 不得出现占位符：${message}`);
+  }
+  const withUrl = probeSanitizedMessage('D:\\a (1) and https://x/y', 'r23xs9');
+  assert.equal(withUrl, '<path> and https://x/y', `括号路径与 URL 并存时 URL 必须保留：${withUrl}`);
+  const fileUrl = probeSanitizedMessage('file:///home/user/data.jsonl', 'r23xs10');
+  assert.equal(fileUrl, '<path>', `file:// 指向文件系统路径必须脱敏：${fileUrl}`);
+});
+
+/* ===================== R33-23-XPERF：括号族压力输入（第二十三轮） =====================
+ * 取消「先配对再判断」之后，扫描必须是单遍线性：括号只增计数，不做回扫。
+ * 三档规模 × 十一类输入，逐条记录输入长度、耗时、输出长度与残留情况。
+ */
+
+test('R33-23-XPERF 括号族压力输入 1KB/10KB/100KB：耗时有界、无路径残留、无异常', () => {
+  const builders = [
+    ['多层嵌套圆括号', (n) => `D:\\${'(a '.repeat(Math.max(1, Math.floor(n / 3)))}${')'.repeat(Math.max(1, Math.floor(n / 3)))}`, false],
+    ['大量未闭合圆括号', (n) => `D:\\${'(a '.repeat(Math.max(1, Math.floor(n / 3)))}`, false],
+    ['大量方括号', (n) => `D:\\${'[b]'.repeat(Math.max(1, Math.floor(n / 3)))}`, false],
+    ['大量未闭合方括号', (n) => `D:\\${'[b '.repeat(Math.max(1, Math.floor(n / 3)))}`, false],
+    ['圆方括号交替嵌套', (n) => `D:\\${'([a '.repeat(Math.max(1, Math.floor(n / 4)))}`, false],
+    ['密集路径起点加括号', (n) => `${'C:\\a (b) '.repeat(Math.max(1, Math.floor(n / 9)))}`, false],
+    ['大量空格后接括号', (n) => `D:\\a.json${' '.repeat(Math.max(1, n))}[backup]`, false],
+    ['超长文件名加括号', (n) => `D:\\${'x'.repeat(Math.max(1, n))}.json (final)`, false],
+    ['大量标点加括号', (n) => `D:\\a${',;:([x])'.repeat(Math.max(1, Math.floor(n / 9)))}`, false],
+    ['多条路径连续加括号', (n) => `${Array.from({ length: Math.max(1, Math.floor(n / 20)) }, () => 'D:\\p (q)\\a.js').join(' and ')}`, false],
+    ['超长自然语言', (n) => `${'the final report is ready '.repeat(Math.max(1, Math.floor(n / 26)))}`, true],
+  ];
+  const sizes = [1024, 10240, 102400];
+  const records = [];
+  let index = 0;
+  for (const [label, build, plain] of builders) {
+    for (const size of sizes) {
+      index += 1;
+      const raw = build(size);
+      const startedAt = Date.now();
+      const message = probeSanitizedMessage(raw, `r23xperf${index}`);
+      const cost = Date.now() - startedAt;
+      records.push(`${label}@${size}: ${raw.length}B/${cost}ms/${message.length}字符`);
+      console.log(`R33-23-XPERF 单项：${label} 目标${size}B 实际${raw.length}B ${cost}ms 输出${message.length}`);
+      assert.ok(Number.isFinite(cost) && cost < 5000, `${label}@${size} 耗时必须可控（${cost}ms）`);
+      if (plain) {
+        assert.ok(!message.includes('<path>'), `${label}@${size} 纯文本不得出现占位符`);
+      } else {
+        assert.ok(!message.includes('backup'), `${label}@${size} 方括号内容不得残留：${message.slice(0, 80)}`);
+        assert.ok(!message.includes('.json'), `${label}@${size} 文件名不得残留：${message.slice(0, 80)}`);
+      }
+    }
+  }
+  assert.equal(records.length, builders.length * sizes.length, '压力用例组合数量必须完整');
+  console.log(`R33-23-XPERF 明细：${records.join(' | ')}`);
 });

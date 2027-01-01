@@ -295,62 +295,35 @@ function hasSeparatorAhead(text, from) {
   return false;
 }
 
-/** 括号配对扫描上限：大量未闭合括号时避免逐次扫到串尾造成 O(n²)（R33-21-02 性能约束） */
-const PAREN_SCAN_LIMIT = 512;
-
-/**
- * 找到与 openIndex 处 `(` 配对的 `)`，找不到返回 -1。
- * 超过 PAREN_SCAN_LIMIT 仍未闭合同样按「找不到」处理，由调用方按路径内容处理。
- */
-function findClosingParen(text, openIndex) {
-  let depth = 0;
-  const limit = Math.min(text.length, openIndex + PAREN_SCAN_LIMIT);
-  for (let i = openIndex; i < limit; i += 1) {
-    const ch = text[i];
-    if (ch === "'" || ch === '"' || ch === '\n' || ch === '\r') return -1;
-    if (ch === '(') depth += 1;
-    else if (ch === ')') {
-      depth -= 1;
-      if (depth === 0) return i;
-    }
-  }
-  return -1;
-}
-
-/**
- * R33-21-02：空格后的括号段是否属于「路径之后的描述」。
- *
- * 必须三条结构事实同时成立，缺一即交回调用方当作路径内容：
- * 末段已带扩展名、括号能闭合、闭合符之后立即是文本边界。
- * 只靠「左括号前有空格」「右括号后没字符」「括号里是英文」都不足以判定——
- * `D:\data\report (final)` 三条全占，但它就是路径。
- */
-function isTrailingParenDescription(text, openIndex) {
-  const close = findClosingParen(text, openIndex);
-  if (close < 0) return false;
-  const after = text[close + 1];
-  return after === undefined || after === ' ' || after === '\t'
-    || after === ',' || after === ';' || after === ':';
-}
-
 /**
  * 从 bodyStart 开始扫描路径主体，返回路径「可能结束」的位置。
  *
- * 边界只认结构：
- * - 引号/换行、未配对的 `)` `]`、`,` `;` `:` `.` 之后紧跟空格或串尾；
+ * 边界只认结构，且分「分组外」与「分组内」两套规则。
+ *
+ * 分组外（不在任何括号/方括号/花括号内）：
+ * - 引号/换行、未配对的 `)` `]` `}`、`,` `;` `:` `.` 之后紧跟空格或串尾；
  * - 空格之后出现新的路径起点；
  * - 末段已带扩展名时，其后的孤立词视为描述（`... d.jsonl failed`）——
  *   这条依赖「扩展名」这个结构事实，不是靠词表猜；
- * - 空格后的括号默认属于路径名（`report (final)`），只有末段已带扩展名且闭合后即边界时才算描述
- *   （`a.jsonl (EACCES)`）；未闭合括号一并按路径内容吞掉，不允许因此泄露。
- * 识别不出的内容一律留在路径内，保证不把路径片段漏到诊断响应里。
+ * - 空格之后紧跟 `(` `[` `{` 一律并入路径：`report.json (final)`、
+ *   `report.json [backup]` 都可能是完整文件名，仅凭「有扩展名 + 括号闭合 +
+ *   闭合后是边界」无法证明路径已经结束（R33-22-01 / R33-22-02）。
+ *
+ * 分组内（圆括号/方括号/花括号深度 > 0）：
+ * - 除引号与换行外一律按路径内容吞掉：空格、标点、扩展名都不构成边界。
+ *   括号里的任何字符都可能是路径名的一部分，提前收手就是把路径片段漏进诊断响应。
+ *
+ * 未闭合的括号同样吞到串尾；识别不出的内容一律留在路径内。
+ * 取舍固定为「宁可多吞描述，不可漏出路径」，不靠任何描述词表猜边界。
  */
 function scanPathBodyEnd(text, bodyStart) {
   const length = text.length;
   let index = bodyStart;
   let parenDepth = 0;
   let bracketDepth = 0;
+  let braceDepth = 0;
   let hasExtension = false;
+  const insideGroup = () => parenDepth > 0 || bracketDepth > 0 || braceDepth > 0;
   while (index < length) {
     const ch = text[index];
     if (ch === "'" || ch === '"' || ch === '\n' || ch === '\r') break;
@@ -361,15 +334,17 @@ function scanPathBodyEnd(text, bodyStart) {
         index = next;
         break;
       }
-      if (isPathStartAt(text, next)) break;
-      if (text[next] === '(') {
-        // R33-21-02：空格后的括号段默认属于路径名（`report (final)`、`release (old version)`）。
-        // 只有「末段已带扩展名 + 括号能闭合 + 闭合后立即是文本边界」同时成立，
-        // 才判为路径之后的描述（`a.jsonl (EACCES)`）。未闭合括号按路径内容处理：宁可多吞不可漏。
-        if (hasExtension && isTrailingParenDescription(text, next)) break;
+      // 分组内：空格与后续词都是路径名的一部分，不做任何边界判断
+      if (insideGroup()) {
         index = next;
         continue;
       }
+      // 分组外的括号族起始符：默认属于路径名（`report.json (final)`、`report.json [backup]`）
+      if (text[next] === '(' || text[next] === '[' || text[next] === '{') {
+        index = next;
+        continue;
+      }
+      if (isPathStartAt(text, next)) break;
       let wordEnd = next;
       while (wordEnd < length && text[wordEnd] !== ' ' && text[wordEnd] !== '\t'
         && text[wordEnd] !== "'" && text[wordEnd] !== '"') wordEnd += 1;
@@ -412,7 +387,30 @@ function scanPathBodyEnd(text, bodyStart) {
       index += 1;
       continue;
     }
-    if (ch === ',' || ch === ';' || ch === ':' || ch === '}') {
+    if (ch === '{') {
+      braceDepth += 1;
+      index += 1;
+      continue;
+    }
+    if (ch === '}') {
+      if (braceDepth > 0) {
+        braceDepth -= 1;
+        index += 1;
+        continue;
+      }
+      const next = index + 1;
+      if (next >= length || text[next] === ' ' || text[next] === '\t') {
+        if (!hasSeparatorAhead(text, next)) break;
+      }
+      index += 1;
+      continue;
+    }
+    // 分组内：标点与扩展名都不构成边界
+    if (insideGroup()) {
+      index += 1;
+      continue;
+    }
+    if (ch === ',' || ch === ';' || ch === ':') {
       const next = index + 1;
       if (next >= length || text[next] === ' ' || text[next] === '\t') {
         if (!hasSeparatorAhead(text, next)) break;
