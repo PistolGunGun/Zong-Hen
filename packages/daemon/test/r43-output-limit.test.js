@@ -1636,9 +1636,10 @@ function f4AssertCacheBounds(snap, limits, label) {
   assert.ok(cache.objects.stderr <= F4_MAX_OBJECTS_PER_STREAM, `${label} stderr 缓存对象数越界`);
   assert.ok(cache.capacity.stdout <= limits.stdoutBytes, `${label} stdout 缓存容量超过单流预算`);
   assert.ok(cache.capacity.stderr <= limits.stderrBytes, `${label} stderr 缓存容量超过单流预算`);
+  assert.ok(cache.capacity.total <= limits.totalBytes, `${label} 两条流缓存容量之和超过合计预算`);
   assert.ok(
-    cache.capacity.total <= Math.min(limits.stdoutBytes, limits.totalBytes) + Math.min(limits.stderrBytes, limits.totalBytes),
-    `${label} 两条流缓存容量超过各自硬上限之和`,
+    cache.objects.stdout + cache.objects.stderr <= F4_MAX_OBJECTS_PER_STREAM * 2,
+    `${label} 长期缓存对象合计超过 2 个`,
   );
   assert.ok(cache.bytes.total <= limits.totalBytes, `${label} 缓存字节之和超过合计预算`);
   assert.equal(cache.bytes.stdout, snap.bytes.stdout, `${label} 缓存字节与 kept.stdout 不一致`);
@@ -2141,4 +2142,327 @@ test('F4-30 非法 UTF-8 不绕过缓存容量限制：按单字节计费且对�
   assert.equal(over.limitExceeded, true);
   assert.equal(over.cache.objects.stdout, 1);
   assert.equal(over.cache.capacity.stdout, full.cache.capacity.stdout);
+});
+
+// ---------------------------------------------------------------------------
+// F5：共享缓存容量约束。核心验收：任何时刻
+//   capacity.stdout <= stdoutBytes
+//   capacity.stderr <= stderrBytes
+//   capacity.stdout + capacity.stderr <= totalBytes
+// 且一条流提前分配的容量不得挤掉另一条流的真实预算。
+// ---------------------------------------------------------------------------
+
+/** 断言共享容量池三条硬不变量（含对象数量），全部通过真实 push/snapshot 流程验证 */
+function f5AssertSharedCapacity(snap, limits, label) {
+  const { cache } = snap;
+  f4AssertCacheBounds(snap, limits, label);
+  assert.ok(cache.capacity.stdout <= limits.stdoutBytes, `${label} stdout 容量超过单流预算`);
+  assert.ok(cache.capacity.stderr <= limits.stderrBytes, `${label} stderr 容量超过单流预算`);
+  assert.ok(cache.capacity.total <= limits.totalBytes, `${label} 两流容量之和超过合计预算`);
+  assert.ok(cache.capacity.total <= cache.capacity.stdout + cache.capacity.stderr, `${label} 容量合计统计不一致`);
+  assert.ok(cache.objects.stdout <= 1, `${label} stdout 长期缓存对象超过 1`);
+  assert.ok(cache.objects.stderr <= 1, `${label} stderr 长期缓存对象超过 1`);
+  assert.ok(cache.objects.stdout + cache.objects.stderr <= 2, `${label} 长期缓存对象合计超过 2`);
+  assert.ok(cache.bytes.total <= cache.capacity.total, `${label} 缓存字节超过已分配容量`);
+  return snap;
+}
+
+test('F5-01 仅 stdout 扩容时，容量不超过 totalBytes', () => {
+  const limits = { stdoutBytes: 256, stderrBytes: 256, totalBytes: 384 };
+  const b = createOutputBudget(limits);
+  assert.equal(b.push('stdout', Buffer.alloc(200, 0x41)), true);
+  const snap = f5AssertSharedCapacity(b.snapshot(), limits, 'F5-01');
+  assert.equal(snap.cache.capacity.stdout, 256);
+  assert.equal(snap.cache.capacity.stderr, 0);
+  assert.ok(snap.cache.capacity.total <= limits.totalBytes);
+});
+
+test('F5-02 仅 stderr 扩容时，容量不超过 totalBytes', () => {
+  const limits = { stdoutBytes: 256, stderrBytes: 256, totalBytes: 384 };
+  const b = createOutputBudget(limits);
+  assert.equal(b.push('stderr', Buffer.alloc(200, 0x42)), true);
+  const snap = f5AssertSharedCapacity(b.snapshot(), limits, 'F5-02');
+  assert.equal(snap.cache.capacity.stdout, 0);
+  assert.equal(snap.cache.capacity.stderr, 256);
+  assert.ok(snap.cache.capacity.total <= limits.totalBytes);
+});
+
+test('F5-03 两流交替扩容：每一步的容量总和都不超过 totalBytes', () => {
+  const limits = { stdoutBytes: 200, stderrBytes: 200, totalBytes: 250 };
+  const b = createOutputBudget(limits);
+  const one = Buffer.from([0x41]);
+  for (let i = 0; i < 125; i += 1) {
+    b.push('stdout', one);
+    b.push('stderr', one);
+    f5AssertSharedCapacity(b.snapshot(), limits, `F5-03-${i}`);
+  }
+  const snap = b.snapshot();
+  assert.equal(snap.occupied.total, 250);
+  assert.equal(snap.bytes.stdout, 125);
+  assert.equal(snap.bytes.stderr, 125);
+  assert.ok(snap.cache.capacity.total <= 250);
+});
+
+test('F5-04 两流都写满各自预算：容量合计不超过 totalBytes', () => {
+  const limits = { stdoutBytes: 256, stderrBytes: 256, totalBytes: 384 };
+  const b = createOutputBudget(limits);
+  assert.equal(b.push('stdout', Buffer.alloc(256, 0x41)), true);
+  assert.equal(b.push('stderr', Buffer.alloc(128, 0x42)), true);
+  const snap = f5AssertSharedCapacity(b.snapshot(), limits, 'F5-04');
+  assert.equal(snap.bytes.stdout, 256);
+  assert.equal(snap.bytes.stderr, 128);
+  assert.equal(snap.occupied.total, 384);
+  assert.equal(snap.cache.capacity.total, 384);
+  assert.equal(b.push('stderr', Buffer.from([0x42])), false);
+  assert.equal(b.snapshot().cache.capacity.total, 384);
+});
+
+test('F5-05 256/256/384 场景：合计容量被压在 384 以内（第四次实现会到 512）', () => {
+  const limits = { stdoutBytes: 256, stderrBytes: 256, totalBytes: 384 };
+  const b = createOutputBudget(limits);
+  assert.equal(b.push('stdout', Buffer.alloc(128, 0x41)), true);
+  assert.equal(b.push('stderr', Buffer.alloc(128, 0x42)), true);
+  let snap = f5AssertSharedCapacity(b.snapshot(), limits, 'F5-05-a');
+  assert.ok(snap.cache.capacity.total <= 384);
+  assert.equal(b.push('stdout', Buffer.alloc(128, 0x41)), true);
+  snap = f5AssertSharedCapacity(b.snapshot(), limits, 'F5-05-b');
+  assert.equal(snap.bytes.stdout, 256);
+  assert.equal(snap.cache.capacity.total, 384);
+  assert.equal(b.push('stderr', Buffer.alloc(128, 0x42)), false);
+  snap = f5AssertSharedCapacity(b.snapshot(), limits, 'F5-05-c');
+  assert.equal(snap.bytes.total, 384);
+  assert.equal(snap.occupied.total, 384);
+  assert.equal(snap.bytes.stdout, 256);
+  assert.equal(snap.bytes.stderr, 128);
+  assert.equal(snap.cache.capacity.total, 384);
+});
+
+test('F5-06 stdout 先扩容、stderr 后扩容：不出现超分配，且回收对端余量', () => {
+  const limits = { stdoutBytes: 128, stderrBytes: 128, totalBytes: 160 };
+  const b = createOutputBudget(limits);
+  assert.equal(b.push('stdout', Buffer.alloc(100, 0x41)), true);
+  let snap = f5AssertSharedCapacity(b.snapshot(), limits, 'F5-06-a');
+  assert.equal(snap.cache.capacity.stdout, 128);
+  assert.equal(b.push('stderr', Buffer.alloc(40, 0x42)), true);
+  snap = f5AssertSharedCapacity(b.snapshot(), limits, 'F5-06-b');
+  assert.equal(snap.bytes.stderr, 40);
+  assert.equal(snap.cache.capacity.stdout, 100);
+  assert.equal(snap.cache.capacity.stderr, 60);
+  assert.equal(snap.cache.capacity.total, 160);
+  assert.ok(snap.cache.shrinks.stdout >= 1);
+});
+
+test('F5-07 stderr 先扩容、stdout 后扩容：不出现超分配', () => {
+  const limits = { stdoutBytes: 128, stderrBytes: 128, totalBytes: 160 };
+  const b = createOutputBudget(limits);
+  assert.equal(b.push('stderr', Buffer.alloc(40, 0x42)), true);
+  assert.equal(b.push('stdout', Buffer.alloc(100, 0x41)), true);
+  const snap = f5AssertSharedCapacity(b.snapshot(), limits, 'F5-07');
+  assert.equal(snap.bytes.stdout, 100);
+  assert.equal(snap.bytes.stderr, 40);
+  assert.equal(snap.cache.capacity.stderr, 40);
+  assert.equal(snap.cache.capacity.stdout, 120);
+  assert.equal(snap.cache.capacity.total, 160);
+  assert.ok(snap.cache.shrinks.stderr >= 1);
+});
+
+test('F5-08 一条流只用少量预算，另一条流仍能用满剩余共享容量', () => {
+  const limits = { stdoutBytes: 100, stderrBytes: 256, totalBytes: 300 };
+  const b = createOutputBudget(limits);
+  assert.equal(b.push('stdout', Buffer.alloc(10, 0x41)), true);
+  const before = b.snapshot();
+  assert.equal(before.cache.capacity.stdout, 100);
+  assert.equal(b.push('stderr', Buffer.alloc(256, 0x42)), true);
+  const snap = f5AssertSharedCapacity(b.snapshot(), limits, 'F5-08');
+  assert.equal(snap.bytes.stderr, 256);
+  assert.equal(snap.cache.capacity.stderr, 256);
+  assert.equal(snap.cache.capacity.stdout, 10);
+  assert.equal(snap.cache.capacity.total, 266);
+  assert.ok(snap.cache.shrinks.stdout >= 1);
+});
+
+test('F5-09 一条流写满单流预算，另一条流不得突破 totalBytes', () => {
+  const limits = { stdoutBytes: 128, stderrBytes: 128, totalBytes: 160 };
+  const b = createOutputBudget(limits);
+  assert.equal(b.push('stdout', Buffer.alloc(128, 0x41)), true);
+  assert.equal(b.push('stderr', Buffer.alloc(32, 0x42)), true);
+  const snap = f5AssertSharedCapacity(b.snapshot(), limits, 'F5-09');
+  assert.equal(snap.bytes.stdout, 128);
+  assert.equal(snap.bytes.stderr, 32);
+  assert.equal(snap.occupied.total, 160);
+  assert.equal(snap.cache.capacity.total, 160);
+  assert.equal(b.push('stderr', Buffer.from([0x42])), false);
+  assert.equal(b.snapshot().cache.capacity.total, 160);
+});
+
+test('F5-10 totalBytes 小于任意单流预算时，仍然满足共享容量上限', () => {
+  const limits = { stdoutBytes: 256, stderrBytes: 256, totalBytes: 100 };
+  const b = createOutputBudget(limits);
+  assert.equal(b.push('stdout', Buffer.alloc(100, 0x41)), true);
+  const snap = f5AssertSharedCapacity(b.snapshot(), limits, 'F5-10');
+  assert.equal(snap.cache.capacity.stdout, 100);
+  assert.equal(snap.cache.capacity.total, 100);
+  assert.equal(b.push('stdout', Buffer.from([0x41])), false);
+  assert.equal(b.snapshot().cache.capacity.total, 100);
+});
+
+test('F5-11 stdout 连续写入大量 1 字节 Buffer：容量合计不越界', () => {
+  const limits = { stdoutBytes: 512, stderrBytes: 64, totalBytes: 300 };
+  const b = createOutputBudget(limits);
+  const one = Buffer.from([0x41]);
+  for (let i = 0; i < 300; i += 1) {
+    assert.equal(b.push('stdout', one), true, `第 ${i + 1} 字节应可写入`);
+    f5AssertSharedCapacity(b.snapshot(), limits, `F5-11-${i}`);
+  }
+  const snap = b.snapshot();
+  assert.equal(snap.bytes.stdout, 300);
+  assert.equal(snap.cache.capacity.total, 300);
+  assert.equal(snap.cache.objects.stdout, 1);
+  assert.equal(b.push('stdout', one), false);
+});
+
+test('F5-12 stderr 连续写入大量 1 字节 Buffer：容量合计不越界', () => {
+  const limits = { stdoutBytes: 64, stderrBytes: 512, totalBytes: 300 };
+  const b = createOutputBudget(limits);
+  const one = Buffer.from([0x42]);
+  for (let i = 0; i < 300; i += 1) {
+    assert.equal(b.push('stderr', one), true, `第 ${i + 1} 字节应可写入`);
+  }
+  const snap = f5AssertSharedCapacity(b.snapshot(), limits, 'F5-12');
+  assert.equal(snap.bytes.stderr, 300);
+  assert.equal(snap.cache.capacity.total, 300);
+  assert.equal(snap.cache.objects.stderr, 1);
+});
+
+test('F5-13 两流交替写入 1 字节：每步容量总和不越界', () => {
+  const limits = { stdoutBytes: 200, stderrBytes: 200, totalBytes: 250 };
+  const b = createOutputBudget(limits);
+  const one = Buffer.from([0x41]);
+  for (let i = 0; i < 100; i += 1) {
+    b.push('stdout', one);
+    b.push('stderr', one);
+    f5AssertSharedCapacity(b.snapshot(), limits, `F5-13-${i}`);
+  }
+  const snap = b.snapshot();
+  assert.equal(snap.bytes.stdout, 100);
+  assert.equal(snap.bytes.stderr, 100);
+  assert.ok(snap.cache.capacity.total <= 250);
+});
+
+test('F5-14 大量小 Buffer 后长期缓存对象仍不超过两个', () => {
+  const limits = { stdoutBytes: 256, stderrBytes: 256, totalBytes: 384 };
+  const b = createOutputBudget(limits);
+  const one = Buffer.from([0x41]);
+  for (let i = 0; i < 192; i += 1) {
+    b.push('stdout', one);
+    b.push('stderr', one);
+  }
+  const snap = f5AssertSharedCapacity(b.snapshot(), limits, 'F5-14');
+  assert.ok(snap.cache.objects.stdout <= 1);
+  assert.ok(snap.cache.objects.stderr <= 1);
+  assert.ok(snap.cache.objects.stdout + snap.cache.objects.stderr <= 2);
+  assert.ok(snap.cache.capacity.total <= 384);
+  // 每次 push 至多触发一次扩容分配，因此分配次数天然有界于 push 次数
+  assert.ok(snap.cache.allocations.stdout + snap.cache.allocations.stderr <= 384);
+});
+
+test('F5-15 超限后继续推送大量 Buffer：容量与对象数量都不增长', () => {
+  const limits = { stdoutBytes: 64, stderrBytes: 64, totalBytes: 96 };
+  const b = createOutputBudget(limits);
+  for (let i = 0; i < 64; i += 1) {
+    b.push('stdout', Buffer.from([0x41]));
+  }
+  assert.equal(b.push('stdout', Buffer.from([0x41])), false);
+  const over = f5AssertSharedCapacity(b.snapshot(), limits, 'F5-15-over');
+  for (let i = 0; i < 100; i += 1) {
+    b.push('stdout', Buffer.alloc(512, 0x41));
+    b.push('stderr', Buffer.alloc(512, 0x42));
+  }
+  const after = b.snapshot();
+  assert.deepEqual(after.cache, over.cache);
+  assert.equal(after.raw.stdout, 64 + 1 + 100 * 512);
+  assert.equal(after.raw.stderr, 100 * 512);
+});
+
+test('F5-16 中文字符跨 Buffer 边界：容量分配不破坏字符', () => {
+  const limits = { stdoutBytes: 64, stderrBytes: 64, totalBytes: 96 };
+  const b = createOutputBudget(limits);
+  const bytes = [...Buffer.from('中文', 'utf8')];
+  for (let i = 0; i < bytes.length; i += 1) {
+    assert.equal(b.push('stdout', Buffer.from([bytes[i]])), true);
+    f5AssertSharedCapacity(b.snapshot(), limits, `F5-16-${i}`);
+  }
+  const snap = b.snapshot();
+  assert.equal(snap.stdout, '中文');
+  assert.equal(snap.bytes.stdout, 6);
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.cache.capacity.total, snap.cache.capacity.stdout);
+});
+
+test('F5-17 Emoji 跨 Buffer 边界：容量分配不破坏字符', () => {
+  const limits = { stdoutBytes: 64, stderrBytes: 64, totalBytes: 96 };
+  const b = createOutputBudget(limits);
+  const bytes = [...Buffer.from('😀', 'utf8')];
+  for (let i = 0; i < bytes.length; i += 1) {
+    assert.equal(b.push('stdout', Buffer.from([bytes[i]])), true);
+    f5AssertSharedCapacity(b.snapshot(), limits, `F5-17-${i}`);
+  }
+  const snap = b.snapshot();
+  assert.equal(snap.stdout, '😀');
+  assert.equal(snap.bytes.stdout, 4);
+  assert.equal(snap.pending.stdout, 0);
+});
+
+test('F5-18 pending 在共享容量紧张时也不突破 totalBytes', () => {
+  const limits = { stdoutBytes: 32, stderrBytes: 32, totalBytes: 40 };
+  const b = createOutputBudget(limits);
+  assert.equal(b.push('stdout', Buffer.alloc(20, 0x41)), true);
+  assert.equal(b.push('stderr', Buffer.alloc(15, 0x42)), true);
+  let snap = f5AssertSharedCapacity(b.snapshot(), limits, 'F5-18-a');
+  assert.equal(snap.occupied.total, 35);
+  assert.equal(b.push('stdout', Buffer.from([0xe4, 0xb8])), true);
+  snap = f5AssertSharedCapacity(b.snapshot(), limits, 'F5-18-b');
+  assert.equal(snap.pending.stdout, 2);
+  assert.equal(snap.occupied.total, 37);
+  assert.ok(snap.occupied.total <= limits.totalBytes);
+  assert.ok(snap.cache.capacity.total <= limits.totalBytes);
+  snap = b.snapshot();
+  assert.equal(snap.cache.capacity.total, 40);
+});
+
+test('F5-19 stop 清理 pending 后不退还已占用预算，容量也不变', () => {
+  const limits = { stdoutBytes: 16, stderrBytes: 16, totalBytes: 24 };
+  const b = createOutputBudget(limits);
+  assert.equal(b.push('stdout', Buffer.from([0xe4, 0xb8])), true);
+  const before = b.snapshot();
+  assert.equal(before.pending.stdout, 2);
+  assert.equal(before.occupied.stdout, 2);
+  b.stop();
+  const after = f5AssertSharedCapacity(b.snapshot(), limits, 'F5-19');
+  assert.equal(after.pending.stdout, 0);
+  assert.equal(after.occupied.stdout, 2);
+  assert.deepEqual(after.cache, before.cache);
+  assert.equal(b.push('stdout', Buffer.from([0x41])), false);
+  assert.deepEqual(b.snapshot().cache, before.cache);
+});
+
+test('F5-20 非法 UTF-8 输入不导致共享容量或 pending 无界增长', () => {
+  const limits = { stdoutBytes: 16, stderrBytes: 16, totalBytes: 24 };
+  const b = createOutputBudget(limits);
+  const illegal = Buffer.from([0xc0]);
+  for (let i = 0; i < 16; i += 1) {
+    b.push('stdout', illegal);
+  }
+  assert.equal(b.push('stdout', illegal), false);
+  for (let i = 0; i < 100; i += 1) {
+    b.push('stdout', illegal);
+    b.push('stderr', illegal);
+  }
+  const snap = f5AssertSharedCapacity(b.snapshot(), limits, 'F5-20');
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.pending.stderr, 0);
+  assert.equal(snap.cache.capacity.total, 16);
+  assert.equal(snap.bytes.stdout, 16);
+  assert.equal(snap.stdout, '\uFFFD'.repeat(16));
+  assert.ok(snap.cache.objects.stdout + snap.cache.objects.stderr <= 2);
 });

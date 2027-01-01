@@ -169,61 +169,112 @@ export function truncateAtCharBoundary(buf, maxBytes) {
 export function createOutputBudget(options = {}) {
   const limits = resolveOutputLimits(options);
   const streamLimit = { stdout: limits.stdoutBytes, stderr: limits.stderrBytes };
-  // F4：缓存结构。每条流恒为「0 或 1 个按需扩容的 Buffer」，容量按页向上取整并封顶在预算内。
+  // F4/F5：缓存结构。每条流恒为「0 或 1 个按需扩容的 Buffer」，
+  // 并且两条流的容量共用同一个池：capacity.stdout + capacity.stderr <= limits.totalBytes。
   // 旧实现用 chunks[key].push(part) 无限追加：字节数虽被 allowance 卡住，但每来一个 data 事件
   // 就永久多一个数组元素和一个独立 Buffer 对象，每次 1 字节的极小分片会让对象数量没有上界。
+  const cacheState = {
+    capacity: { stdout: 0, stderr: 0 },
+    bytes: { stdout: 0, stderr: 0 },
+    buffers: { stdout: null, stderr: null },
+    allocations: { stdout: 0, stderr: 0 },
+    shrinks: { stdout: 0, stderr: 0 },
+  };
+
   const stores = { stdout: createStreamStore('stdout'), stderr: createStreamStore('stderr') };
 
+  function peerKey(key) {
+    return key === 'stdout' ? 'stderr' : 'stdout';
+  }
+
   /**
-   * 单流缓存：一个按需扩容的 Buffer，长期持有的对象数量恒为 0 或 1。
-   * 扩容按页翻倍并封顶在 min(单流预算, 合计预算)，扩容次数 ≤ log2(预算/页)。
+   * 容量回收：把一条流的容量缩到它的实际字节数，未使用的预留容量还给共享池。
+   * 只在另一条流扩容且共享池不足时触发，保证不会因为「对方的预留余量」拒绝本流的真实预算。
    */
-  function createStreamStore(key) {
-    const hardCap = Math.min(streamLimit[key], limits.totalBytes);
-    let buffer = null;
-    let length = 0;
-    let capacity = 0;
-    let allocations = 0;
-
-    /** 扩容到放得下 extra 字节；超过预算硬上限返回 false，由调用方按超限处理 */
-    function ensure(extra) {
-      const need = length + extra;
-      if (need <= capacity) return true;
-      if (need > hardCap) return false;
-      let next = capacity === 0 ? Math.min(OUTPUT_CACHE_PAGE_BYTES, hardCap) : capacity;
-      while (next < need) next *= 2;
-      if (next > hardCap) next = hardCap;
-      const grown = Buffer.allocUnsafe(next);
-      if (length > 0) buffer.copy(grown, 0, 0, length);
-      buffer = grown;
-      capacity = next;
-      allocations += 1;
-      return true;
+  function shrinkTo(key, target) {
+    if (cacheState.capacity[key] <= target) return;
+    if (target <= 0) {
+      cacheState.buffers[key] = null;
+      cacheState.capacity[key] = 0;
+      cacheState.shrinks[key] += 1;
+      return;
     }
+    const smaller = Buffer.allocUnsafe(target);
+    if (cacheState.bytes[key] > 0) {
+      cacheState.buffers[key].copy(smaller, 0, 0, cacheState.bytes[key]);
+    }
+    cacheState.buffers[key] = smaller;
+    cacheState.capacity[key] = target;
+    cacheState.shrinks[key] += 1;
+  }
 
+  /**
+   * 共享池扩容。need 是本次写入后该流需要的总容量。
+   *  1) 本流余量够 → 直接用，不动共享池；
+   *  2) 本流余量不够 → 先回收对端未使用的预留容量（shrink 到对端实际字节），再重算可用容量；
+   *  3) 回收后仍不够 → 返回 false，由调用方按超限处理（此时是真实容量不足，不是被对方的余量挤掉）。
+   * 不变式：capacity[key] <= streamLimit[key] 且 capacity.stdout + capacity.stderr <= totalBytes。
+   */
+  function ensureCapacity(key, extra) {
+    const need = cacheState.bytes[key] + extra;
+    if (need <= cacheState.capacity[key]) return true;
+    if (need > streamLimit[key] || need > limits.totalBytes) return false;
+
+    const peer = peerKey(key);
+    let avail = Math.min(streamLimit[key], limits.totalBytes - cacheState.capacity[peer]);
+    if (need > avail && cacheState.capacity[peer] > cacheState.bytes[peer]) {
+      shrinkTo(peer, cacheState.bytes[peer]);
+      avail = Math.min(streamLimit[key], limits.totalBytes - cacheState.capacity[peer]);
+    }
+    if (need > avail) return false;
+
+    let target =
+      cacheState.capacity[key] === 0
+        ? Math.min(OUTPUT_CACHE_PAGE_BYTES, avail)
+        : cacheState.capacity[key];
+    while (target < need) target *= 2;
+    if (target > avail) target = avail;
+
+    const grown = Buffer.allocUnsafe(target);
+    if (cacheState.bytes[key] > 0) {
+      cacheState.buffers[key].copy(grown, 0, 0, cacheState.bytes[key]);
+    }
+    cacheState.buffers[key] = grown;
+    cacheState.capacity[key] = target;
+    cacheState.allocations[key] += 1;
+    return true;
+  }
+
+  /** 单流缓存句柄：长期持有的 Buffer 数量恒为 0 或 1，容量由共享池统一分配 */
+  function createStreamStore(key) {
     return {
       /** 把片段复制进自有 Buffer：外部 chunk 引用不再被长期持有 */
       write(part) {
         if (part.length === 0) return true;
-        if (!ensure(part.length)) return false;
-        part.copy(buffer, length);
-        length += part.length;
+        if (!ensureCapacity(key, part.length)) return false;
+        part.copy(cacheState.buffers[key], cacheState.bytes[key]);
+        cacheState.bytes[key] += part.length;
         return true;
       },
       view() {
-        return buffer === null ? EMPTY_BUFFER : buffer.subarray(0, length);
+        return cacheState.buffers[key] === null
+          ? EMPTY_BUFFER
+          : cacheState.buffers[key].subarray(0, cacheState.bytes[key]);
       },
       get bytes() {
-        return length;
+        return cacheState.bytes[key];
       },
       get capacity() {
-        return capacity;
+        return cacheState.capacity[key];
       },
       get objects() {
-        return buffer === null ? 0 : 1;
+        return cacheState.buffers[key] === null ? 0 : 1;
       },
       get allocations() {
-        return allocations;
+        return cacheState.allocations[key];
+      },
+      get shrinks() {
+        return cacheState.shrinks[key];
       },
     };
   }
@@ -354,6 +405,8 @@ export function createOutputBudget(options = {}) {
           total: stores.stdout.capacity + stores.stderr.capacity,
         },
         allocations: { stdout: stores.stdout.allocations, stderr: stores.stderr.allocations },
+        // F5：容量回收次数。只在对端扩容且共享池不足时发生，可用来观察是否出现抖动。
+        shrinks: { stdout: stores.stdout.shrinks, stderr: stores.stderr.shrinks },
         bytes: {
           stdout: stores.stdout.bytes,
           stderr: stores.stderr.bytes,
