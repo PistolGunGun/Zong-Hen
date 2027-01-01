@@ -1780,3 +1780,135 @@ test('R33-23-M 空格路径后的错误描述不吞并，诊断字段保持完�
     rmTmp(dir);
   }
 });
+
+
+/* ===================== R33-24：Windows 小写空格路径脱敏（第二十轮第一阶段） =====================
+ * 上一轮末段规则用「空格段首字符不是小写字母」区分路径与自然语言。这个前提不成立：
+ * Windows 文件系统允许目录名以任意大小写开头，`D:\Users\alice\my folder` 因此只脱敏到 `my`，
+ * `folder` 直接进诊断响应（实际输出 `<path> folder`）。
+ *
+ * 以下用例把边界判据从「大小写」换成「描述词黑名单 + 结构判据」后的行为固定下来，
+ * 全部经真实 Store.readDiagnostics() 调用链。无引号、无扩展名的 Windows 路径与自然语言之间
+ * 存在固有歧义，取舍见第二十轮第一阶段报告「已知限制」一节。
+ */
+
+test('R33-24-A Windows 小写空格目录：整条路径脱敏', () => {
+  const message = probeReadErrorMessage('D:\\Users\\alice\\my folder', 'r24a');
+  assert.equal(message, '<path>', `小写空格目录必须整段脱敏：${message}`);
+});
+
+test('R33-24-B Windows 含空格项目目录：整条路径脱敏', () => {
+  const message = probeReadErrorMessage('D:\\My Projects\\ZongHen', 'r24b');
+  assert.equal(message, '<path>', `含空格项目目录必须整段脱敏：${message}`);
+});
+
+test('R33-24-C 小写空格路径后接 permission denied：描述保留', () => {
+  const message = probeReadErrorMessage('D:\\data\\my folder permission denied', 'r24c');
+  assert.equal(message, '<path> permission denied', `描述词不得并入路径：${message}`);
+});
+
+test('R33-24-D 小写空格路径后接 access failed：描述保留', () => {
+  const message = probeReadErrorMessage('D:\\data\\my folder access failed', 'r24d');
+  assert.equal(message, '<path> access failed', `access 必须按描述词处理：${message}`);
+});
+
+test('R33-24-E 小写空格路径后接 error：描述保留', () => {
+  const message = probeReadErrorMessage('D:\\data\\my folder error', 'r24e');
+  assert.equal(message, '<path> error', `error 必须按描述词处理：${message}`);
+});
+
+test('R33-24-F 空格目录下多级文件路径：整条路径脱敏', () => {
+  const message = probeReadErrorMessage('D:\\data\\my folder\\src\\index.js', 'r24f');
+  assert.equal(message, '<path>', `空格目录下的文件路径必须整段脱敏：${message}`);
+});
+
+test('R33-24-G 空格目录下文件路径后接标点与描述：标点和描述保留', () => {
+  const message = probeReadErrorMessage('D:\\data\\my folder\\src\\index.js, permission denied', 'r24g');
+  assert.equal(message, '<path>, permission denied', `标点与描述必须保留：${message}`);
+});
+
+test('R33-24-H UNC 共享名与目录含空格：整条路径脱敏', () => {
+  const message = probeReadErrorMessage('\\\\server\\my share\\my folder\\file.jsonl', 'r24h');
+  assert.equal(message, '<path>', `UNC 含空格路径必须整段脱敏：${message}`);
+});
+
+test('R33-24-I POSIX 空格目录多级路径：整条路径脱敏', () => {
+  const message = probeReadErrorMessage('/home/my folder/project', 'r24i');
+  assert.equal(message, '<path>', `POSIX 空格目录必须整段脱敏：${message}`);
+});
+
+test('R33-24-J POSIX 小写空格路径后接 permission denied：描述保留', () => {
+  const message = probeReadErrorMessage('/tmp/my folder permission denied', 'r24j');
+  assert.equal(message, '<path> permission denied', `POSIX 描述词不得并入路径：${message}`);
+});
+
+test('R33-24-K 两条 POSIX 空格路径：分别脱敏', () => {
+  const message = probeReadErrorMessage('/tmp/my folder and /home/another folder', 'r24k');
+  assert.equal(message, '<path> and <path>', `两条路径必须分别脱敏：${message}`);
+});
+
+test('R33-24-L POSIX 连续空格段目录下的文件：整条路径脱敏', () => {
+  const message = probeReadErrorMessage('/tmp/a b c/data.jsonl', 'r24l');
+  assert.equal(message, '<path>', `连续空格目录下的文件必须整段脱敏：${message}`);
+});
+
+test('R33-24-M 无路径的普通英文句子：不得误判', () => {
+  const message = probeReadErrorMessage('The folder permission was denied', 'r24m');
+  assert.equal(message, 'The folder permission was denied', `普通句子不得被脱敏：${message}`);
+  assert.ok(!message.includes('<path>'), `普通句子不得出现占位符：${message}`);
+});
+
+test('R33-24-N 含 folder 的普通英文句子：不得误判', () => {
+  const message = probeReadErrorMessage('The file is in my folder', 'r24n');
+  assert.equal(message, 'The file is in my folder', `普通句子不得被脱敏：${message}`);
+  assert.ok(!message.includes('<path>'), `普通句子不得出现占位符：${message}`);
+});
+
+test('R33-24-O file:// 形式含空格路径：整条路径脱敏', () => {
+  const message = probeReadErrorMessage('file:///D:/My Projects/file.jsonl', 'r24o');
+  assert.equal(message, '<path>', `file:// 含空格路径必须整段脱敏：${message}`);
+});
+
+test('R33-24-P 多条 Windows 空格路径与描述混合：每条独立脱敏', () => {
+  const message = probeReadErrorMessage('open D:\\Alpha Beta\\src\\a.js and D:\\Gamma Delta\\b.js failed', 'r24p');
+  assert.equal(message, 'open <path> and <path> failed', `每条路径必须独立脱敏：${message}`);
+  assert.ok(!message.includes('Alpha'), `不得泄露第一段路径：${message}`);
+  assert.ok(!message.includes('Gamma'), `不得泄露第二段路径：${message}`);
+});
+
+test('R33-24-Q 含括号与句尾标点的 Windows 路径：路径完整脱敏', () => {
+  const message = probeReadErrorMessage('open D:\\Alpha Beta\\report(final), retry', 'r24q');
+  assert.equal(message, 'open <path>, retry', `成对括号必须并入路径、句尾逗号保留：${message}`);
+
+  const semi = probeReadErrorMessage('open D:\\Alpha Beta\\report(final); retry', 'r24q2');
+  assert.equal(semi, 'open <path>; retry', `分号必须保留在路径之外：${semi}`);
+});
+
+/* ===================== R33-24 加固：描述词扩充后的反例保护 =====================
+ * 描述词表扩充到 access / is / are / was / were 等词之后，最容易出现的退化是
+ * 「把描述词当路径」或「把合法目录名当描述词」。下面锁定两侧边界。
+ */
+
+test('R33-24 加固：扩充的描述词仍原样保留', () => {
+  const missing = probeReadErrorMessage('open D:\\data\\report is missing', 'r24x1');
+  assert.equal(missing, 'open <path> is missing', `is 必须作为描述词保留：${missing}`);
+
+  const notFound = probeReadErrorMessage('open D:\\data\\report was not found', 'r24x2');
+  assert.equal(notFound, 'open <path> was not found', `was 必须作为描述词保留：${notFound}`);
+});
+
+test('R33-24 加固：常见目录名不被描述词表误伤', () => {
+  const data = probeReadErrorMessage('open D:\\My App\\data', 'r24x3');
+  assert.equal(data, 'open <path>', `data 必须并入路径：${data}`);
+
+  const backup = probeReadErrorMessage('open /tmp/My App backup', 'r24x4');
+  assert.equal(backup, 'open <path>', `backup 必须并入路径：${backup}`);
+});
+
+test('R33-24 加固：连续调用结果稳定', () => {
+  const raw = 'D:\\data\\my folder access failed';
+  const first = probeReadErrorMessage(raw, 'r24x5');
+  const second = probeReadErrorMessage(raw, 'r24x6');
+  assert.equal(first, second, `同一输入连续两次结果必须一致：${first} vs ${second}`);
+  assert.equal(first, '<path> access failed', `稳定结果必须是脱敏后的形态：${first}`);
+});

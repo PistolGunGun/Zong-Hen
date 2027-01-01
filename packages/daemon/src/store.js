@@ -238,10 +238,38 @@ const PATH_TAIL_PAREN = String.raw`(?:${PATH_ATOM_CHAR}*\([^\s\\/'"]*\))`;
 const PATH_TAIL_BRACKET = String.raw`(?:${PATH_ATOM_CHAR}*\[[^\s\\/'"]*\])`;
 const PATH_TAIL_JOIN = String.raw`(?:${PATH_ATOM_CHAR}+(?:[,;:]${PATH_ATOM_CHAR}+)+)`;
 /**
- * 末段·含空格但无扩展名（Windows / UNC）：只接受首字符不是小写字母的空格段
- * （`Doe`、`Projects`、`(old)`），这样 `because access was denied` 这类小写描述词不会被并进路径。
+ * 常见错误描述词：空格段命中这些词即判定为自然语言描述，不并入路径。
+ *
+ * R33-24（第二十轮）在原表基础上补充 access / is / are / was / were / be / been / has / have / had。
+ * 补充依据只有两类：本轮必须覆盖的错误文本形态（`access failed`、`is missing`、`was not found`），
+ * 以及 Node 文件系统错误消息里固定的系动词与助动词。这不是通用英文词表 ——
+ * `my`、`data`、`backup`、`folder`、`Project` 这类常见目录名刻意不进表，
+ * 否则合法目录名会被当成描述词截断，路径后半段反而漏出去。
  */
-const PATH_TAIL_SPACED = String.raw`(?:${PATH_TOKEN}(?:${PATH_GAP}[^a-z\s\\/'"\r\n,;:)\]\.][^\s\\/'"\r\n]*)+)`;
+const PATH_DESC_WORDS = String.raw`not|found|denied|permission|failed|failure|error|missing|invalid|unknown|refused|unavailable|exists|and|or|but|cannot|unable|already|locked|timeout|directory|file|too|many|because|while|when|expected|actual|then|also|after|before|again|retry|aborted|access|is|are|was|were|be|been|has|have|had`;
+/** 描述词负向前瞻：只有整词命中才算描述（`is` 不该命中 `island`），词后必须紧跟边界 */
+const PATH_TAIL_WORD = String.raw`(?!(?:${PATH_DESC_WORDS})(?=$|[\s,;:)\]'"{}]))`;
+/** 末段名字：允许体内出现标点，但末字符不得是句子标点（`,;:)]}.`），标点留给 PATH_TRAIL */
+const PATH_NAME_SEG = String.raw`(?:[^\s\\/'"\r\n]*[^\s\\/'"\r\n,;:)\]\.])`;
+/**
+ * 末段·含空格但无扩展名（Windows / UNC）。
+ *
+ * R33-24（第二十轮）：原实现要求空格段的第一个字符不是小写字母，靠大小写区分「路径」与「自然语言」。
+ * 这个前提不成立 —— Windows 文件系统允许目录名以任意大小写开头，于是
+ * `D:\Users\alice\my folder` 只脱敏到 `my`，`folder` 直接进了诊断响应（`<path> folder`）。
+ *
+ * 现改为与 POSIX 末段同一套判据，不再看大小写：
+ * - 空格段命中描述词（`permission`、`access`、`is`…）即停止并入，描述原样保留；
+ * - 空格段之后紧跟路径分隔符，说明是下一段目录或下一条路径的起点，同样停止；
+ * - 最多并入 3 个空格段：`D:\data\my big long folder` 这类三段以上英文目录名不会在中间被截断，
+ *   而描述侧仍由描述词表兜住（`is missing`、`was not found`、`access failed` 均在第一个描述词处停止）。
+ *
+ * 能力边界：无引号、无扩展名的 Windows 路径与自然语言之间本就存在固有歧义。实测取舍是
+ * 「宁可多并入，也不少并入」—— `D:\data\my folder backup` 会被整体当成路径（描述被并入），
+ * 而 `D:\data\my folder extra words here` 在第三段之后收尾、尾部 `here` 仍会残留。
+ * 两侧都无法做到同时正确，具体边界见本阶段报告「已知限制」。
+ */
+const PATH_TAIL_SPACED = String.raw`(?:${PATH_TOKEN}(?:${PATH_GAP}${PATH_TAIL_WORD}${PATH_NAME_SEG}(?![ ]*[\\/])){1,3})`;
 /** 末段·裸名：最后一个字符不能是结束标点，标点留给 PATH_TRAIL 原样输出 */
 const PATH_TAIL_BARE = String.raw`(?:[^\s\\/'"\r\n,;:)\]]*[^\s\\/'"\r\n,;:)\]\.])`;
 /** 路径之后的结束标点：属于句子而不属于路径，替换时原样保留 */
@@ -257,11 +285,10 @@ const PATH_TAIL_WIN = String.raw`(?:${PATH_TAIL_EXT}|${PATH_TAIL_PAREN}|${PATH_T
  * 空格段若命中常见错误描述词（`permission`、`denied`、`failed`、`and`…），判定为自然语言描述并停止并入，
  * 因此 `/tmp/My Project permission denied` 只脱敏到 `My Project`，`permission denied` 原样保留。
  * 短段（`/tmp/a b c`）、大写段、含标点段（`final.json`、`(old)`、`[backup]`）照常并入。
+ *
+ * R33-24：描述词表与 PATH_NAME_SEG 已上移到 PATH_TAIL_SPACED 之前 —— Windows / UNC 末段
+ * 与 POSIX 末段现在共用同一份边界判据，不再各自维护一套。
  */
-const PATH_DESC_WORDS = String.raw`not|found|denied|permission|failed|failure|error|missing|invalid|unknown|refused|unavailable|exists|and|or|but|cannot|unable|already|locked|timeout|directory|file|too|many|because|while|when|expected|actual|then|also|after|before|again|retry|aborted`;
-const PATH_TAIL_WORD = String.raw`(?!(?:${PATH_DESC_WORDS})(?=$|[\s,;:)\]'"{}]))`;
-/** POSIX 末段名字：允许体内出现标点，但末字符不得是句子标点（`,;:)]}.`），标点留给 PATH_TRAIL */
-const PATH_NAME_SEG = String.raw`(?:[^\s\\/'"\r\n]*[^\s\\/'"\r\n,;:)\]\.])`;
 const PATH_TAIL_FIRST_SEG = String.raw`(?:${PATH_GAP}${PATH_TAIL_WORD}${PATH_NAME_SEG}(?![ ]*[\\/]))`;
 const PATH_TAIL_MORE_SEG = String.raw`(?:${PATH_GAP}${PATH_TAIL_WORD}${PATH_NAME_SEG}(?![ ]*[\\/]))`;
 const PATH_TAIL_POSIX_SEG = String.raw`${PATH_TAIL_FIRST_SEG}?${PATH_TAIL_MORE_SEG}{0,2}`;
