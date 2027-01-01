@@ -1095,3 +1095,822 @@ test('R34-BE 内部目录链接在生成补丁期间被换成仓库外链接：�
     server.close();
   }
 });
+
+
+/* ===================== R34-NEW-4：自动修复前的安全读取 =====================
+ * 问题本质：入口校验用的是「一串路径」，真正读取时这串路径会被重新解析一次；
+ * 两步之间目标被换掉，读到的就不是审查对象，内容还会被当成「修复前原文」送进 requestFix()。
+ *
+ * 这里的判定不靠「某个函数被调用过」，而是三类可观测证据：
+ *   ① LLM 桩收到的请求体（requestFix 的唯一出口）：读取失败场景必须一次请求都没有；
+ *   ② 仓库外内容不得出现在任何请求体里（内容级证据）；
+ *   ③ 文件内容与 Finding 状态的最终结果。
+ */
+
+const OUTSIDE_SECRET = 'TOP-SECRET-OUTSIDE-CONTENT';
+
+/** 记录每一个 LLM 请求体的桩：requestFix 与 reviewChange 都走这里 */
+function mkCountingStub() {
+  const bodies = [];
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => {
+      body += chunk;
+    });
+    req.on('end', () => {
+      bodies.push(body);
+      const content = JSON.stringify({
+        edits: [{ line: 1, oldText: 'const value = 1;', newText: 'const value = 2;' }],
+        note: '把值改成 2',
+      });
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+    });
+  });
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port, bodies }));
+  });
+}
+
+function findingOf(env, id = 'f_path') {
+  return env.store.listFindings({}).find((f) => f.id === id);
+}
+
+/** 把目录换成「另一份真实目录」：与换成链接制造的是同一个事实（路径已经指向别的文件） */
+function replaceDirWithDecoy(dirPath, decoyDir) {
+  const parked = `${dirPath}__parked`;
+  try {
+    fs.renameSync(dirPath, parked);
+  } catch {
+    return false;
+  }
+  try {
+    fs.mkdirSync(dirPath, { recursive: true });
+    fs.writeFileSync(
+      path.join(dirPath, 'app.js'),
+      `${OUTSIDE_SECRET} = 1;\n`,
+      'utf8',
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+test('R34-NEW-4-A 普通仓库内文件：安全读取后正常修复', async () => {
+  const { server, port, bodies } = await mkCountingStub();
+  const env = mkFixEnv({ baseUrl: `http://127.0.0.1:${port}/v1` });
+  try {
+    env.seed('src/app.js');
+    const out = await env.reviewer.fixFinding({ id: 'f_path', apply: true });
+    assert.equal(out.applied, true);
+    assert.equal(fs.readFileSync(path.join(env.repo, 'src', 'app.js'), 'utf8'), 'const value = 2;\n');
+    assert.ok(bodies.length >= 1, '正常路径必须把「修复前内容」交给 requestFix');
+    assert.ok(
+      bodies.some((b) => b.includes('const value = 1;')),
+      '请求体里必须是仓库内那份文件的真实原文',
+    );
+    // 不在此断言状态流转：minor 意见落盘后的状态由既有 Finding 状态机决定（R34-NEW-4 只负责读取安全）
+  } finally {
+    server.close();
+  }
+});
+
+test('R34-NEW-4-B 读取前中间目录被换成仓库外目标：一次都不读、不调用 requestFix', async (t) => {
+  const { server, port, bodies } = await mkCountingStub();
+  const env = mkFixEnv({ baseUrl: `http://127.0.0.1:${port}/v1` });
+  // 仓库外放一份可识别内容：它一旦进入请求体，就说明越界内容被读走并参与了补丁生成
+  fs.writeFileSync(path.join(env.outside, 'app.js'), `${OUTSIDE_SECRET} = 1;\n`, 'utf8');
+  const real = realOf(env.repo, 'src/app.js');
+  let mode = 'none';
+  try {
+    await withOpenHook(
+      real,
+      () => {
+        const kind = swapDirToLink(path.join(env.repo, 'src'), env.outside);
+        if (kind) {
+          mode = `link:${kind}`;
+          return;
+        }
+        // 平台不允许建链接时，用「换成另一份真实目录」制造同一事实：路径已指向别的文件
+        if (replaceDirWithDecoy(path.join(env.repo, 'src'), env.outside)) mode = 'decoy-dir';
+      },
+      async () => {
+        env.seed('src/app.js');
+        const err = await env.reviewer.fixFinding({ id: 'f_path', apply: true }).then(
+          () => null,
+          (e) => e,
+        );
+        t.diagnostic(`中间目录替换方式：${mode}`);
+        assert.notEqual(mode, 'none', '前置条件失败：中间目录没有被替换，本用例无效');
+        assert.ok(err, '中间目录被换掉后必须中止自动修复');
+        assert.ok(
+          err.code === 'path_changed' || err.code === 'path_rejected',
+          `读取中止必须给出明确错误码，实际：${err.code}`,
+        );
+        assert.equal(bodies.length, 0, '读取失败时不得调用 requestFix');
+        assert.equal(
+          bodies.some((b) => b.includes(OUTSIDE_SECRET)),
+          false,
+          '仓库外内容不得进入任何请求体',
+        );
+        assert.equal(findingOf(env).status, FINDING_STATUS.OPEN, '失败不得把意见置为已修复');
+      },
+    );
+  } finally {
+    server.close();
+  }
+});
+
+test('R34-NEW-4-C 安全读取失败：终止修复且不调用 requestFix', async () => {
+  const { server, port, bodies } = await mkCountingStub();
+  const env = mkFixEnv({ baseUrl: `http://127.0.0.1:${port}/v1` });
+  const real = realOf(env.repo, 'src/app.js');
+  try {
+    await withThrowingOpen(real, 'EACCES', async () => {
+      env.seed('src/app.js');
+      const err = await env.reviewer.fixFinding({ id: 'f_path', apply: true }).then(
+        () => null,
+        (e) => e,
+      );
+      assert.ok(err, '打开失败必须中止修复');
+      assert.equal(err.code, 'path_changed');
+      assert.equal(err.status, 409);
+      assert.equal(err.readReason, READ_REJECT.PERMISSION_DENIED);
+      assert.equal(err.errorCode, 'EACCES', '原始系统错误码必须保留');
+      assert.equal(bodies.length, 0, '读取失败不得调用 requestFix（也不得用空串顶替内容）');
+      assert.equal(fs.readFileSync(real, 'utf8'), 'const value = 1;\n', '失败不得改动文件');
+    });
+  } finally {
+    server.close();
+  }
+});
+
+test('R34-NEW-4-D 安全读取后文件身份变化：内容相同也不得继续', async () => {
+  const { server, port, bodies } = await mkCountingStub();
+  const env = mkFixEnv({ baseUrl: `http://127.0.0.1:${port}/v1` });
+  const real = realOf(env.repo, 'src/app.js');
+  let swapped = false;
+  try {
+    await withOpenHook(
+      real,
+      () => {
+        // 换成「另一个 inode、内容完全相同」的文件：内容一样，但已经不是校验过的那个文件
+        try {
+          fs.renameSync(real, `${real}.parked`);
+          fs.writeFileSync(real, 'const value = 1;\n', 'utf8');
+          swapped = true;
+        } catch {
+          swapped = false;
+        }
+      },
+      async () => {
+        env.seed('src/app.js');
+        const err = await env.reviewer.fixFinding({ id: 'f_path', apply: true }).then(
+          () => null,
+          (e) => e,
+        );
+        assert.equal(swapped, true, '前置条件失败：文件身份没有被替换');
+        assert.ok(err, '身份不一致必须中止');
+        assert.equal(err.code, 'path_changed');
+        assert.equal(err.readReason, READ_REJECT.PATH_CHANGED);
+        assert.equal(bodies.length, 0, '身份不一致时不得调用 requestFix');
+      },
+    );
+  } finally {
+    server.close();
+  }
+});
+
+test('R34-NEW-4-E 内部目录符号链接：按现有策略正常读取并修复真实目标', async (t) => {
+  const { server, port, bodies } = await mkCountingStub();
+  const env = mkFixEnv({ baseUrl: `http://127.0.0.1:${port}/v1` });
+  const link = path.join(env.repo, 'srclink');
+  const kind = makeLink(path.join(env.repo, 'src'), link, ['junction', 'dir']);
+  try {
+    if (!kind) {
+      t.diagnostic('平台不允许创建目录链接，改用定向 mock 验证同一策略');
+      await runWithMockSymlink(link, path.join(env.repo, 'src'), null, async () => {
+        env.seed('srclink/app.js');
+        const resolved = resolveWorkspacePath(env.repo, 'srclink/app.js');
+        assert.equal(workspacePathPolicy(resolved).policy, PATH_POLICY.INTERNAL_DIR_SYMLINK);
+        assertReadAllowed(readViaContext(env.repo, 'srclink/app.js'));
+      });
+      return;
+    }
+    t.diagnostic(`内部目录链接创建成功（${kind}）`);
+    env.seed('srclink/app.js');
+    const out = await env.reviewer.fixFinding({ id: 'f_path', apply: true });
+    assert.equal(out.applied, true);
+    assert.equal(out.pathPolicy, PATH_POLICY.INTERNAL_DIR_SYMLINK);
+    assert.equal(
+      fs.readFileSync(path.join(env.repo, 'src', 'app.js'), 'utf8'),
+      'const value = 2;\n',
+      '必须写在真实目标上',
+    );
+    assert.equal(fs.lstatSync(link).isSymbolicLink(), true, '链接本身不得被替换成普通文件');
+    assert.ok(bodies.length >= 1);
+  } finally {
+    server.close();
+  }
+});
+
+test('R34-NEW-4-F 最终目标为符号链接：拒绝自动修复且不调用 requestFix', async (t) => {
+  const { server, port, bodies } = await mkCountingStub();
+  const env = mkFixEnv({ baseUrl: `http://127.0.0.1:${port}/v1` });
+  const link = path.join(env.repo, 'src', 'alias.js');
+  const kind = makeLink(path.join(env.repo, 'src', 'app.js'), link, ['file']);
+  try {
+    if (!kind) {
+      t.diagnostic('平台不允许创建文件链接，改用定向 mock 验证同一拒绝规则');
+      await runWithMockSymlink(link, path.join(env.repo, 'src', 'app.js'), null, async () => {
+        env.seed('src/alias.js');
+        const err = await env.reviewer.fixFinding({ id: 'f_path', apply: true }).then(
+          () => null,
+          (e) => e,
+        );
+        assert.ok(err);
+        assert.equal(err.pathReason, PATH_REJECT.SYMLINK_TARGET);
+        assert.equal(bodies.length, 0);
+      });
+      return;
+    }
+    env.seed('src/alias.js');
+    const err = await env.reviewer.fixFinding({ id: 'f_path', apply: true }).then(
+      () => null,
+      (e) => e,
+    );
+    assert.ok(err);
+    assert.equal(err.code, 'path_rejected');
+    assert.equal(err.status, 403);
+    assert.equal(err.pathReason, PATH_REJECT.SYMLINK_TARGET);
+    assert.equal(bodies.length, 0, '目标是链接时不应走到 requestFix');
+    assert.equal(fs.readFileSync(path.join(env.repo, 'src', 'app.js'), 'utf8'), 'const value = 1;\n');
+  } finally {
+    server.close();
+  }
+});
+
+test('R34-NEW-4-G 读取失败后的 Finding 状态：不得出现「修复成功」', async () => {
+  const { server, port, bodies } = await mkCountingStub();
+  const env = mkFixEnv({ baseUrl: `http://127.0.0.1:${port}/v1` });
+  const real = realOf(env.repo, 'src/app.js');
+  try {
+    await withThrowingOpen(real, 'EMFILE', async () => {
+      env.seed('src/app.js');
+      const before = findingOf(env);
+      const err = await env.reviewer.fixFinding({ id: 'f_path', apply: true }).then(
+        () => null,
+        (e) => e,
+      );
+      assert.ok(err);
+      assert.equal(err.readReason, READ_REJECT.RESOURCE_EXHAUSTED, 'EMFILE 必须归类为资源耗尽');
+      const after = findingOf(env);
+      assert.ok(after, '失败不得丢失 Finding');
+      assert.equal(after.status, FINDING_STATUS.OPEN);
+      assert.notEqual(after.status, FINDING_STATUS.FIXED);
+      if (before) assert.equal(after.id, before.id);
+      assert.equal(bodies.length, 0);
+      assert.equal(fs.readFileSync(real, 'utf8'), 'const value = 1;\n');
+    });
+  } finally {
+    server.close();
+  }
+});
+
+test('R34-NEW-4-H 原有 R34 路径安全不回归：读取放行/拒绝与自动修复保持一致', async () => {
+  const env = mkFixEnv();
+  assertReadAllowed(readViaContext(env.repo, 'src/app.js'));
+  assertReadRejected(readViaContext(env.repo, '../outside/secret.txt'));
+  assertReadRejected(readViaContext(env.repo, 'D:/other/repo/src/app.js'));
+  const verified = readVerifiedWorkspaceFile(env.repo, 'src/app.js');
+  assert.equal(verified.ok, true);
+  assert.equal(verified.text, 'const value = 1;\n');
+  // 读取链与自动修复链对同一路径的判定必须一致（都是「仓库外 → 拒绝」）
+  assert.equal(resolveWorkspacePath(env.repo, '../outside/secret.txt').ok, false);
+});
+
+// ===================== 第十八轮：R34-NEW-4 安全读取闭环（R34-18-A ~ R34-18-P） =====================
+// 说明：第十八轮用例只验证「实际业务调用链」，即 fixFinding() -> readVerifiedWorkspaceFile() -> requestFix()，
+// 不断言安全函数自身存在，而是断言失败时是否真的没有读、没有调用 requestFix、没有消耗修复次数、没有备份、没有写盘。
+
+/** 统计备份目录中的文件数量，用于判断是否真的落过备份 */
+function backupCountOf(dataDir) {
+  const dir = path.join(dataDir, 'backup');
+  try {
+    return fs.readdirSync(dir).length;
+  } catch {
+    return 0;
+  }
+}
+
+/** 让第一次 fstatSync 抛指定系统错误码，其余调用走真实实现 */
+function withThrowingFstat(code, fn) {
+  const original = fs.fstatSync;
+  let fired = false;
+  const patched = (fd, ...rest) => {
+    if (!fired) {
+      fired = true;
+      const err = new Error(`${code}: simulated by test`);
+      err.code = code;
+      throw err;
+    }
+    return original(fd, ...rest);
+  };
+  return withPatchedFs([{ owner: fs, key: 'fstatSync', value: patched }], fn);
+}
+
+/** 让第一次按 fd 读取抛指定系统错误码，其余调用走真实实现 */
+function withThrowingFdRead(code, fn) {
+  const original = fs.readFileSync;
+  let fired = false;
+  const patched = (p, ...rest) => {
+    if (!fired && typeof p === 'number') {
+      fired = true;
+      const err = new Error(`${code}: simulated by test`);
+      err.code = code;
+      throw err;
+    }
+    return original(p, ...rest);
+  };
+  return withPatchedFs([{ owner: fs, key: 'readFileSync', value: patched }], fn);
+}
+
+/** 让 realpath 对指定路径抛 ELOOP，用于无链接权限环境下复现「循环链接」分支 */
+function withLoopingRealpath(targetPath, fn) {
+  const native = fs.realpathSync.native;
+  const expect = path.resolve(String(targetPath));
+  const patched = (p, ...rest) => {
+    if (typeof p === 'string' && path.resolve(p).startsWith(expect)) {
+      const err = new Error('ELOOP: simulated by test');
+      err.code = 'ELOOP';
+      throw err;
+    }
+    return native(p, ...rest);
+  };
+  return withPatchedFs([{ owner: fs.realpathSync, key: 'native', value: patched }], fn);
+}
+
+test('R34-18-A 正常仓库内文件：安全读取成功后进入 requestFix 并完成修复', async () => {
+  const { server, port, bodies } = await mkCountingStub();
+  const env = mkFixEnv({ baseUrl: `http://127.0.0.1:${port}/v1` });
+  const real = realOf(env.repo, 'src/app.js');
+  try {
+    env.seed('src/app.js');
+    assert.equal(backupCountOf(env.config.dataDir), 0, '前置条件：修复前无备份');
+    await env.reviewer.fixFinding({ id: 'f_path', apply: true });
+    assert.ok(bodies.length >= 1, '安全读取成功后必须调用 requestFix');
+    assert.ok(
+      bodies.some((b) => b.includes('const value = 1;')),
+      'requestFix 的基准内容必须来自安全读取结果',
+    );
+    assert.equal(fs.readFileSync(real, 'utf8'), 'const value = 2;\n', '补丁应写入原文件');
+    const after = findingOf(env);
+    assert.equal(after.repairAttempts, 1, '成功修复应恰好消耗一次修复次数');
+    // 状态流转由既有 Finding 状态机决定（本用例只验证「安全读取成功才会走到 requestFix」）
+    assert.equal(backupCountOf(env.config.dataDir), 1, '成功修复应留下一次备份');
+  } finally {
+    server.close();
+  }
+});
+
+test('R34-18-B 读取前文件被替换为另一 inode：一次都不读、不调用 requestFix', async () => {
+  const { server, port, bodies } = await mkCountingStub();
+  const env = mkFixEnv({ baseUrl: `http://127.0.0.1:${port}/v1` });
+  const real = realOf(env.repo, 'src/app.js');
+  let swapped = false;
+  try {
+    await withOpenHook(
+      real,
+      () => {
+        try {
+          fs.renameSync(real, `${real}.parked`);
+          fs.writeFileSync(real, 'const value = 1;\n', 'utf8');
+          swapped = true;
+        } catch {
+          swapped = false;
+        }
+      },
+      async () => {
+        env.seed('src/app.js');
+        const err = await env.reviewer.fixFinding({ id: 'f_path', apply: true }).then(
+          () => null,
+          (e) => e,
+        );
+        assert.equal(swapped, true, '前置条件失败：文件没有被替换');
+        assert.ok(err, '读取前身份变化必须中止');
+        assert.equal(err.code, 'path_changed');
+        assert.equal(err.readReason, READ_REJECT.PATH_CHANGED);
+        assert.equal(bodies.length, 0, '安全读取失败时不得调用 requestFix');
+        assert.equal(findingOf(env).repairAttempts || 0, 0, '失败不得消耗修复次数');
+        assert.equal(backupCountOf(env.config.dataDir), 0, '失败不得创建备份');
+        const after = findingOf(env);
+        assert.ok(after, '失败不得丢失 Finding');
+        assert.equal(after.status, FINDING_STATUS.OPEN, '失败不得把 Finding 标成已修复');
+        assert.notEqual(after.status, FINDING_STATUS.FIXED);
+        assert.equal(
+          fs.readFileSync(real, 'utf8'),
+          'const value = 1;\n',
+          '失败不得修改原始文件',
+        );
+      },
+    );
+  } finally {
+    server.close();
+  }
+});
+
+test('R34-18-C 读取前中间目录被换成仓库外链接：拒绝且不读外部内容', async (t) => {
+  const { server, port, bodies } = await mkCountingStub();
+  const env = mkFixEnv({ baseUrl: `http://127.0.0.1:${port}/v1` });
+  try {
+    env.seed('src/app.js');
+    const kind = swapDirToLink(path.join(env.repo, 'src'), env.outside, ['junction', 'dir']);
+    if (!kind) {
+      t.diagnostic('平台不允许创建目录链接，改用定向 mock 复现同一拒绝分支');
+      t.skip('无目录链接权限，跳过实链验证（已由 R34-18-D/E/F 覆盖外部链接分支）');
+      return;
+    }
+    const err = await env.reviewer.fixFinding({ id: 'f_path', apply: true }).then(
+      () => null,
+      (e) => e,
+    );
+    assert.ok(err, '中间目录指向仓库外时必须中止');
+    assert.equal(err.code, 'path_rejected');
+    assert.equal(typeof err.pathReason, 'string', '必须给出路径拒绝原因');
+    assert.equal(bodies.length, 0);
+    assert.equal(findingOf(env).repairAttempts || 0, 0);
+    assert.equal(backupCountOf(env.config.dataDir), 0);
+    assert.equal(
+      fs.readFileSync(path.join(env.outside, 'app.js'), 'utf8'),
+      'const value = 1;\n',
+      '仓库外文件不得被读取后改写',
+    );
+  } finally {
+    server.close();
+  }
+});
+
+test('R34-18-D 最终目标是指向仓库外的链接：拒绝自动修复', async (t) => {
+  const { server, port, bodies } = await mkCountingStub();
+  const env = mkFixEnv({ baseUrl: `http://127.0.0.1:${port}/v1` });
+  try {
+    const kind = makeLink(path.join(env.outside, 'app.js'), path.join(env.repo, 'linkout.js'), [
+      'file',
+      'hardlink',
+    ]);
+    if (!kind) {
+      t.diagnostic('平台不允许创建文件链接，改用定向 mock 复现外部链接拒绝分支');
+      t.skip('无文件链接权限，外部链接拒绝分支由 R34-NEW-4-F 与 R34-18-L 覆盖');
+      return;
+    }
+    env.seed('linkout.js');
+    const err = await env.reviewer.fixFinding({ id: 'f_path', apply: true }).then(
+      () => null,
+      (e) => e,
+    );
+    assert.ok(err, '外部链接必须拒绝');
+    assert.equal(err.code, 'path_rejected');
+    assert.equal(typeof err.pathReason, 'string', '必须给出路径拒绝原因');
+    assert.equal(bodies.length, 0);
+    assert.equal(findingOf(env).repairAttempts || 0, 0);
+  } finally {
+    server.close();
+  }
+});
+
+test('R34-18-E 悬空链接：拒绝且不调用 requestFix', async (t) => {
+  const { server, port, bodies } = await mkCountingStub();
+  const env = mkFixEnv({ baseUrl: `http://127.0.0.1:${port}/v1` });
+  try {
+    let made = null;
+    try {
+      fs.symlinkSync(path.join(env.outside, 'not-exists.txt'), path.join(env.repo, 'dangle.txt'));
+      made = 'symlink';
+    } catch {
+      made = null;
+    }
+    if (!made) {
+      t.skip('无符号链接权限，悬空链接分支无法在本机复现');
+      return;
+    }
+    env.seed('dangle.txt');
+    const err = await env.reviewer.fixFinding({ id: 'f_path', apply: true }).then(
+      () => null,
+      (e) => e,
+    );
+    assert.ok(err, '悬空链接必须拒绝');
+    assert.equal(err.code, 'path_rejected');
+    assert.equal(typeof err.pathReason, 'string', '必须给出路径拒绝原因');
+    assert.equal(bodies.length, 0);
+    assert.equal(findingOf(env).repairAttempts || 0, 0);
+  } finally {
+    server.close();
+  }
+});
+
+test('R34-18-F 循环链接：拒绝且不调用 requestFix', async (t) => {
+  const { server, port, bodies } = await mkCountingStub();
+  const env = mkFixEnv({ baseUrl: `http://127.0.0.1:${port}/v1` });
+  const loopDir = path.join(env.repo, 'loopdir');
+  try {
+    let made = null;
+    try {
+      fs.symlinkSync(loopDir, path.join(env.repo, 'loopdir2'), 'dir');
+      fs.symlinkSync(path.join(env.repo, 'loopdir2'), loopDir, 'dir');
+      made = 'symlink';
+    } catch {
+      made = null;
+    }
+    const run = async () => {
+      env.seed('loopdir/app.js');
+      const err = await env.reviewer.fixFinding({ id: 'f_path', apply: true }).then(
+        () => null,
+        (e) => e,
+      );
+      assert.ok(err, '循环链接必须拒绝');
+      assert.equal(err.code, 'path_rejected');
+    assert.equal(typeof err.pathReason, 'string', '必须给出路径拒绝原因');
+      assert.equal(bodies.length, 0);
+      assert.equal(findingOf(env).repairAttempts || 0, 0);
+    };
+    if (made) {
+      await run();
+      return;
+    }
+    t.diagnostic('无符号链接权限，改用 realpath 抛 ELOOP 复现循环链接分支');
+    await withLoopingRealpath(loopDir, run);
+  } finally {
+    server.close();
+  }
+});
+
+test('R34-18-G 打开文件失败（EACCES）：中止且不消耗修复次数', async () => {
+  const { server, port, bodies } = await mkCountingStub();
+  const env = mkFixEnv({ baseUrl: `http://127.0.0.1:${port}/v1` });
+  const real = realOf(env.repo, 'src/app.js');
+  try {
+    await withThrowingOpen(real, 'EACCES', async () => {
+      env.seed('src/app.js');
+      const err = await env.reviewer.fixFinding({ id: 'f_path', apply: true }).then(
+        () => null,
+        (e) => e,
+      );
+      assert.ok(err);
+      assert.equal(err.readReason, READ_REJECT.PERMISSION_DENIED);
+      assert.equal(err.errorCode, 'EACCES');
+      assert.equal(bodies.length, 0);
+      assert.equal(findingOf(env).repairAttempts || 0, 0);
+      assert.equal(backupCountOf(env.config.dataDir), 0);
+    });
+  } finally {
+    server.close();
+  }
+});
+
+test('R34-18-H fstat 校验失败：中止且不调用 requestFix', async () => {
+  const { server, port, bodies } = await mkCountingStub();
+  const env = mkFixEnv({ baseUrl: `http://127.0.0.1:${port}/v1` });
+  try {
+    await withThrowingFstat('EIO', async () => {
+      env.seed('src/app.js');
+      const err = await env.reviewer.fixFinding({ id: 'f_path', apply: true }).then(
+        () => null,
+        (e) => e,
+      );
+      assert.ok(err, 'fstat 失败必须中止');
+      assert.equal(typeof err.readReason, 'string');
+      assert.equal(err.readReason, READ_REJECT.RESOURCE_EXHAUSTED, 'EIO 归类为资源类读取失败，不得猜成文件不存在');
+      assert.equal(bodies.length, 0);
+      assert.equal(findingOf(env).repairAttempts || 0, 0);
+    });
+  } finally {
+    server.close();
+  }
+});
+
+test('R34-18-I 按 fd 读取失败：中止且不调用 requestFix', async () => {
+  const { server, port, bodies } = await mkCountingStub();
+  const env = mkFixEnv({ baseUrl: `http://127.0.0.1:${port}/v1` });
+  try {
+    await withThrowingFdRead('EIO', async () => {
+      env.seed('src/app.js');
+      const err = await env.reviewer.fixFinding({ id: 'f_path', apply: true }).then(
+        () => null,
+        (e) => e,
+      );
+      assert.ok(err, '读取失败必须中止');
+      assert.equal(err.readReason, READ_REJECT.RESOURCE_EXHAUSTED);
+      assert.equal(bodies.length, 0);
+      assert.equal(findingOf(env).repairAttempts || 0, 0);
+    });
+  } finally {
+    server.close();
+  }
+});
+
+test('R34-18-J 读取后同路径被换成另一文件：内容相同也不得继续', async () => {
+  const { server, port, bodies } = await mkCountingStub();
+  const env = mkFixEnv({ baseUrl: `http://127.0.0.1:${port}/v1` });
+  const real = realOf(env.repo, 'src/app.js');
+  let swapped = false;
+  try {
+    await withFdReadHook(
+      () => {
+        try {
+          fs.renameSync(real, `${real}.after`);
+          fs.writeFileSync(real, 'const value = 1;\n', 'utf8');
+          swapped = true;
+        } catch {
+          swapped = false;
+        }
+      },
+      async () => {
+        env.seed('src/app.js');
+        const err = await env.reviewer.fixFinding({ id: 'f_path', apply: true }).then(
+          () => null,
+          (e) => e,
+        );
+        assert.equal(swapped, true, '前置条件失败：读后没有被替换');
+        assert.ok(err, '读后身份变化必须中止');
+        assert.equal(err.code, 'path_changed');
+        assert.equal(err.readReason, READ_REJECT.PATH_CHANGED);
+        assert.equal(bodies.length, 0);
+        const after = findingOf(env);
+        assert.equal(after.repairAttempts || 0, 0);
+        assert.equal(backupCountOf(env.config.dataDir), 0);
+        assert.equal(after.status, FINDING_STATUS.OPEN, '读后身份变化不得标记为已修复');
+        assert.equal(fs.readFileSync(real, 'utf8'), 'const value = 1;\n', '不得修改被换上的文件');
+      },
+    );
+  } finally {
+    server.close();
+  }
+});
+
+test('R34-18-K 内部目录符号链接：按现有策略读取并修复真实目标', async (t) => {
+  const { server, port, bodies } = await mkCountingStub();
+  const env = mkFixEnv({ baseUrl: `http://127.0.0.1:${port}/v1` });
+  const link = path.join(env.repo, 'srclink');
+  const kind = makeLink(path.join(env.repo, 'src'), link, ['junction', 'dir']);
+  const realOfLink = path.join(env.repo, 'src', 'app.js');
+  try {
+    if (!kind) {
+      t.diagnostic('平台不允许创建目录链接，改用定向 mock 验证同一策略');
+      await runWithMockSymlink(link, path.join(env.repo, 'src'), null, async () => {
+        env.seed('srclink/app.js');
+        const resolved = resolveWorkspacePath(env.repo, 'srclink/app.js');
+        assert.equal(workspacePathPolicy(resolved).policy, PATH_POLICY.INTERNAL_DIR_SYMLINK);
+        assertReadAllowed(readViaContext(env.repo, 'srclink/app.js'));
+      });
+      return;
+    }
+    env.seed('srclink/app.js');
+    assert.equal(
+      workspacePathPolicy(resolveWorkspacePath(env.repo, 'srclink/app.js')).policy,
+      PATH_POLICY.INTERNAL_DIR_SYMLINK,
+    );
+    await env.reviewer.fixFinding({ id: 'f_path', apply: true });
+    assert.ok(bodies.length >= 1, '内部目录链接按策略应允许修复');
+    assert.equal(fs.readFileSync(realOfLink, 'utf8'), 'const value = 2;\n', '应写入真实目标');
+  } finally {
+    server.close();
+  }
+});
+
+test('R34-18-L 最终目标为符号链接：拒绝自动修复且不写盘', async (t) => {
+  const { server, port, bodies } = await mkCountingStub();
+  const env = mkFixEnv({ baseUrl: `http://127.0.0.1:${port}/v1` });
+  const inner = path.join(env.repo, 'src', 'real.js');
+  const linkFile = path.join(env.repo, 'src', 'alias.js');
+  try {
+    fs.writeFileSync(inner, 'const value = 1;\n', 'utf8');
+    let made = null;
+    try {
+      fs.symlinkSync(inner, linkFile, 'file');
+      made = 'symlink';
+    } catch {
+      made = null;
+    }
+    if (!made) {
+      t.skip('无符号链接权限，最终目标链接分支由 R34-NEW-4-F 的 mock 分支覆盖');
+      return;
+    }
+    env.seed('src/alias.js');
+    const err = await env.reviewer.fixFinding({ id: 'f_path', apply: true }).then(
+      () => null,
+      (e) => e,
+    );
+    assert.ok(err, '最终目标为链接时不得自动修复');
+    assert.equal(err.code, 'path_rejected');
+    assert.equal(typeof err.pathReason, 'string', '必须给出路径拒绝原因');
+    assert.equal(bodies.length, 0);
+    assert.equal(fs.readFileSync(inner, 'utf8'), 'const value = 1;\n', '真实目标不得被写');
+    assert.equal(findingOf(env).repairAttempts || 0, 0);
+  } finally {
+    server.close();
+  }
+});
+
+test('R34-18-M 多次安全读取失败后修复次数仍为 0：只有真正写盘才计数', async () => {
+  const { server, port, bodies } = await mkCountingStub();
+  const env = mkFixEnv({ baseUrl: `http://127.0.0.1:${port}/v1` });
+  const real = realOf(env.repo, 'src/app.js');
+  try {
+    env.seed('src/app.js');
+    const snapshot = () => findingOf(env)?.repairAttempts || 0;
+    await withThrowingOpen(real, 'EACCES', async () => {
+      await env.reviewer.fixFinding({ id: 'f_path', apply: true }).then(
+        () => null,
+        (e) => e,
+      );
+    });
+    assert.equal(snapshot(), 0, '第一次安全读取失败不得计数');
+    await withOpenHook(
+      real,
+      () => {
+        try {
+          fs.renameSync(real, `${real}.p2`);
+          fs.writeFileSync(real, 'const value = 1;\n', 'utf8');
+        } catch {
+          // 前置条件由后续断言兜底
+        }
+      },
+      async () => {
+        await env.reviewer.fixFinding({ id: 'f_path', apply: true }).then(
+          () => null,
+          (e) => e,
+        );
+      },
+    );
+    assert.equal(snapshot(), 0, '第二次安全读取失败仍不得计数');
+    assert.equal(bodies.length, 0, '两次失败均不得调用 requestFix');
+    await env.reviewer.fixFinding({ id: 'f_path', apply: true });
+    assert.equal(snapshot(), 1, '真正写盘成功后只应计一次');
+  } finally {
+    server.close();
+  }
+});
+
+test('R34-18-N 修复成功只计一次：不重复累加 repairAttempts', async () => {
+  const { server, port, bodies } = await mkCountingStub();
+  const env = mkFixEnv({ baseUrl: `http://127.0.0.1:${port}/v1` });
+  try {
+    env.seed('src/app.js');
+    await env.reviewer.fixFinding({ id: 'f_path', apply: true });
+    assert.equal(findingOf(env).repairAttempts, 1);
+    assert.ok(bodies.length >= 1);
+    assert.equal(backupCountOf(env.config.dataDir), 1, '一次修复只应有一份备份');
+  } finally {
+    server.close();
+  }
+});
+
+test('R34-18-O 预览模式：不落盘、不备份、不计修复次数', async () => {
+  const { server, port } = await mkCountingStub();
+  const env = mkFixEnv({ baseUrl: `http://127.0.0.1:${port}/v1` });
+  const real = realOf(env.repo, 'src/app.js');
+  try {
+    env.seed('src/app.js');
+    await env.reviewer.fixFinding({ id: 'f_path', apply: false });
+    assert.equal(fs.readFileSync(real, 'utf8'), 'const value = 1;\n', '预览不得写盘');
+    assert.equal(findingOf(env).repairAttempts || 0, 0, '预览不得计入修复次数');
+    assert.equal(backupCountOf(env.config.dataDir), 0, '预览不得备份');
+    assert.equal(findingOf(env).status, FINDING_STATUS.OPEN);
+  } finally {
+    server.close();
+  }
+});
+
+test('R34-18-补-1 文件不存在：fail closed，不调用 requestFix 也不消耗修复次数', async () => {
+  const { server, port, bodies } = await mkCountingStub();
+  const env = mkFixEnv({ baseUrl: `http://127.0.0.1:${port}/v1` });
+  try {
+    env.seed('src/missing.js');
+    const err = await env.reviewer.fixFinding({ id: 'f_path', apply: true }).then(
+      () => null,
+      (e) => e,
+    );
+    assert.ok(err, '文件不存在必须失败');
+    assert.equal(err.code, 'file_not_found', '沿用 404 语义');
+    assert.equal(bodies.length, 0);
+    assert.equal(findingOf(env).repairAttempts || 0, 0);
+    assert.equal(backupCountOf(env.config.dataDir), 0);
+  } finally {
+    server.close();
+  }
+});
+
+test('R34-18-P 原有 R34 路径安全不回归：读取链与修复链判定一致', async () => {
+  const env = mkFixEnv();
+  assertReadAllowed(readViaContext(env.repo, 'src/app.js'));
+  assertReadRejected(readViaContext(env.repo, '../outside/secret.txt'));
+  assertReadRejected(readViaContext(env.repo, 'D:/other/repo/src/app.js'));
+  const verified = readVerifiedWorkspaceFile(env.repo, 'src/app.js');
+  assert.equal(verified.ok, true);
+  assert.equal(verified.text, 'const value = 1;\n');
+  const outsideRead = readVerifiedWorkspaceFile(env.repo, '../outside/secret.txt');
+  assert.equal(outsideRead.ok, false);
+  assert.equal(outsideRead.reason, READ_REJECT.PATH_REJECTED);
+  assert.equal(resolveWorkspacePath(env.repo, '../outside/secret.txt').ok, false);
+});

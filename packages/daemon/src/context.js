@@ -377,6 +377,18 @@ export function readVerifiedWorkspaceFile(root, file) {
   // 同一个路径、不同的文件：检查后目标被替换（换成另一个文件或换成符号链接都算）
   if (expected && opened && expected !== opened) return fail(READ_REJECT.PATH_CHANGED);
 
+  // 读完之后再核验一次「文件身份」：路径此刻仍必须指向刚才实际打开的那个文件。
+  // 只复算 realpath 不够——目标可能被换成另一个同路径的文件（甚至换成链接再指回仓库内），
+  // 那样 realpath 依旧在仓库内，但读到的内容已经不是审查对象了。
+  try {
+    const afterStat = fs.lstatSync(real);
+    if (afterStat.isSymbolicLink()) return fail(READ_REJECT.PATH_CHANGED);
+    const afterId = fileIdentity(afterStat);
+    if (opened && afterId && afterId !== opened) return fail(READ_REJECT.PATH_CHANGED);
+  } catch (err) {
+    return fail(classifyReadError(err?.code), { errorCode: err?.code || null });
+  }
+
   // 读完之后复算一次：相对路径的含义变了（中间目录被换成链接、目标被换掉），内容一律不交出去
   const after = resolveWorkspacePath(root, file);
   if (!after.ok) {

@@ -798,3 +798,985 @@ test('R33-AJ 诊断与拒绝信息不得暴露绝对路径', () => {
     rmTmp(dir);
   }
 });
+
+
+/* ===================== R33-NEW-1：诊断信息不得泄露本机绝对路径 =====================
+ * 上一轮只对 errorMessage 做了脱敏，但 readDiagnostics() 里还有 dataDir 这类直出字段。
+ * 诊断会经 API / 日志 / 界面流转，绝对路径（用户目录、项目目录、盘符）不该跟着走。
+ * 判定统一落在「序列化后的整份对象」上，而不是逐字段挑着看 —— 避免漏字段。
+ */
+
+/** 让读取抛出携带指定消息的错误，用于构造含盘符 / POSIX 绝对路径的原始系统错误 */
+function withReadErrorContaining(message, fn) {
+  const original = fs.readFileSync;
+  fs.readFileSync = () => {
+    const err = new Error(message);
+    err.code = 'EACCES';
+    throw err;
+  };
+  try {
+    return fn();
+  } finally {
+    fs.readFileSync = original;
+  }
+}
+
+function assertNoAbsolutePath(diag, dir, label) {
+  const text = JSON.stringify(diag);
+  assert.ok(!text.includes(dir), `${label}：诊断不得包含真实数据目录 ${dir}`);
+  if (process.platform === 'win32') {
+    // 盘符路径：C:\ 或 C:/
+    assert.ok(!/[A-Za-z]:[\\/]/.test(text), `${label}：诊断不得包含盘符绝对路径`);
+  }
+  // UNC 路径
+  assert.ok(!/\\\\[^\s"]/.test(text), `${label}：诊断不得包含 UNC 路径`);
+  // POSIX 多级绝对路径（排除 JSON 转义与正则里的普通斜杠）
+  assert.ok(!/(?<![\w.:])\/(?:[^\s"/]+\/)+[^\s"]*\.jsonl/.test(text), `${label}：诊断不得包含 POSIX 绝对路径`);
+}
+
+test('R33-NEW-1-A 正常诊断信息：不包含本机绝对路径', () => {
+  const dir = mkTmp('n1a');
+  try {
+    fs.writeFileSync(path.join(dir, 'findings.jsonl'), '', 'utf8');
+    fs.writeFileSync(path.join(dir, 'changes.jsonl'), '', 'utf8');
+    const store = new Store(dir);
+    const diag = store.readDiagnostics();
+    assert.equal(diag.degraded, false);
+    assertNoAbsolutePath(diag, dir, '正常诊断');
+    assert.equal(diag.dataDir, '<path>', 'dataDir 必须换成稳定占位符');
+    // 第十八轮收紧：不再输出最后一级目录名（可能等于项目名/用户自定义目录名）
+    assert.equal('dataDirName' in diag, false, '不得再输出 dataDirName');
+    assert.equal(path.isAbsolute(String(diag.dataDir)), false);
+  } finally {
+    rmTmp(dir);
+  }
+});
+
+test('R33-NEW-1-B Windows 盘符路径：不泄露盘符与用户目录', () => {
+  const dir = mkTmp('n1b');
+  try {
+    const raw = "EACCES: permission denied, open 'C:\\Users\\alice\\proj\\.zonghen\\findings.jsonl'";
+    const broken = withReadErrorContaining(raw, () => new Store(dir));
+    const diag = broken.readDiagnostics();
+    const message = String(diag.files.findings.errorMessage || '');
+    assert.ok(message.includes('<path>'), `盘符路径应被替换为占位符：${message}`);
+    assert.ok(!message.includes('C:\\Users'), `不得泄露盘符与用户目录：${message}`);
+    assert.ok(!message.includes('alice'), `不得泄露用户名：${message}`);
+    assert.equal(diag.files.findings.errorCode, 'EACCES', '错误码必须保留');
+  } finally {
+    rmTmp(dir);
+  }
+});
+
+test('R33-NEW-1-C POSIX /home 路径：不泄露真实目录', () => {
+  const dir = mkTmp('n1c');
+  try {
+    const raw = "EACCES: permission denied, open '/home/alice/proj/.zonghen/findings.jsonl'";
+    const broken = withReadErrorContaining(raw, () => new Store(dir));
+    const diag = broken.readDiagnostics();
+    const message = String(diag.files.findings.errorMessage || '');
+    assert.ok(message.includes('<path>'), `POSIX 绝对路径应被替换为占位符：${message}`);
+    assert.ok(!message.includes('/home/alice'), `不得泄露真实目录：${message}`);
+    assert.ok(!message.includes('alice'), `不得泄露用户名：${message}`);
+  } finally {
+    rmTmp(dir);
+  }
+});
+
+test('R33-NEW-1-D 坏数据文件：保留定位信息并脱敏', () => {
+  const dir = mkTmp('n1d');
+  try {
+    fs.writeFileSync(path.join(dir, 'findings.jsonl'), '{"id":"f1"}\n{broken\n', 'utf8');
+    const store = new Store(dir);
+    const diag = store.readDiagnostics();
+    assertNoAbsolutePath(diag, dir, '坏数据诊断');
+    const file = diag.files.findings;
+    // 定位信息不能被脱敏删掉：文件名、行号、字节偏移、错误码、错误类型都要在
+    assert.equal(file.file, 'findings.jsonl', '文件名（不含目录）必须保留');
+    assert.equal(file.errorCode, STORE_RECORD_ERROR.INVALID_JSON);
+    assert.equal(typeof file.line, 'number');
+    assert.equal(typeof file.byteOffset, 'number');
+    assert.ok(file.line >= 2, '损坏行号必须指出真实位置');
+    assert.equal(diag.errors.length, file.errorCount);
+    for (const item of diag.errors) {
+      assert.ok(!path.isAbsolute(String(item.file)), '逐条错误同样只给文件名');
+    }
+  } finally {
+    rmTmp(dir);
+  }
+});
+
+test('R33-NEW-1-E 原有诊断能力不回归：字段与状态语义保持', () => {
+  const dir = mkTmp('n1e');
+  try {
+    const store = new Store(dir);
+    const diag = store.readDiagnostics();
+    for (const key of ['dataDir', 'findings', 'changes', 'degraded', 'storeState', 'writable', 'files', 'errors', 'indexed']) {
+      assert.ok(key in diag, `诊断字段缺失：${key}`);
+    }
+    assert.equal(diag.findings, STORE_READ_STATE.MISSING);
+    assert.equal(diag.changes, STORE_READ_STATE.MISSING);
+    assert.equal(diag.storeState, STORE_STATE.READY);
+    assert.equal(diag.writable, true);
+    assert.equal(diag.degraded, false);
+    assert.equal(diag.indexed.findings, 0);
+    assert.equal(diag.indexed.changes, 0);
+    // 降级时 readable 语义不变：诊断仍可读，但 writable 必须为 false
+    const broken = withReadErrorWithPath('EACCES', () => new Store(dir));
+    const degraded = broken.readDiagnostics();
+    assert.equal(degraded.degraded, true);
+    assert.equal(degraded.writable, false);
+    assert.equal(degraded.storeState, STORE_STATE.DEGRADED_READ_FAILED);
+    assertNoAbsolutePath(degraded, dir, '降级诊断');
+  } finally {
+    rmTmp(dir);
+  }
+});
+
+/* ===================== 第十八轮：R33-NEW-1 诊断路径脱敏验收（R33-18-A ~ R33-18-J） =====================
+ * 编号与《第十八轮》4.4 表一致：
+ *   A Windows 盘符绝对路径 / B Windows 用户目录 / C POSIX /home / D macOS /Users /
+ *   E 外部工作区路径 / F 嵌套诊断字段 / G 错误消息带绝对路径 /
+ *   H 正常诊断信息（保留有效状态）/ I Store degraded 状态 / J 原有 R33 不回归
+ * 判定统一对「readDiagnostics() 完整返回对象」递归扫描，不逐字段挑着看。
+ * 上一轮新增的 dataDirName（最后一级目录名）已按 4.3「默认优先固定占位符」移除。
+ */
+
+/** 递归收集对象内所有字符串值，用于「整份对象」级别的泄露扫描 */
+function collectStrings(input, acc = []) {
+  if (typeof input === 'string') {
+    acc.push(input);
+    return acc;
+  }
+  if (Array.isArray(input)) {
+    for (const item of input) collectStrings(item, acc);
+    return acc;
+  }
+  if (input && typeof input === 'object') {
+    for (const value of Object.values(input)) collectStrings(value, acc);
+  }
+  return acc;
+}
+
+/** 递归断言：任何字符串都不得出现盘符路径、UNC 路径、/home、/Users、真实数据目录或不必要标识 */
+function assertDiagnosticsRedacted(diag, dir, label, extraForbidden = []) {
+  for (const text of collectStrings(diag)) {
+    assert.ok(!/[A-Za-z]:[\\/]/.test(text), `${label}：出现盘符绝对路径 -> ${text}`);
+    assert.ok(!/\\\\[^\s"]/.test(text), `${label}：出现 UNC 路径 -> ${text}`);
+    assert.ok(
+      !/(^|[^\w])\/(home|Users|root)\//.test(text),
+      `${label}：出现 POSIX 用户目录 -> ${text}`,
+    );
+    assert.ok(!text.includes(dir), `${label}：出现真实数据目录 -> ${text}`);
+    for (const word of extraForbidden) {
+      assert.ok(!text.includes(word), `${label}：出现不该暴露的标识 ${word} -> ${text}`);
+    }
+  }
+  assert.equal(path.isAbsolute(String(diag.dataDir)), false, `${label}：dataDir 不得是绝对路径`);
+}
+
+test('R33-18-A Windows 盘符绝对路径：整份诊断对象脱敏', () => {
+  const dir = mkTmp('r18a');
+  try {
+    const raw = "EACCES: permission denied, open 'C:\\Users\\alice\\proj\\.zonghen\\findings.jsonl'";
+    const broken = withReadErrorContaining(raw, () => new Store(dir));
+    const diag = broken.readDiagnostics();
+    assertDiagnosticsRedacted(diag, dir, 'R33-18-A', ['alice']);
+    assert.equal(diag.files.findings.errorCode, 'EACCES', '错误码必须保留');
+  } finally {
+    rmTmp(dir);
+  }
+});
+
+test('R33-18-B Windows 用户目录（正斜杠形式）：同样不得泄露', () => {
+  const dir = mkTmp('r18b');
+  try {
+    const raw = "EPERM: operation not permitted, open 'C:/Users/alice/proj/.zonghen/findings.jsonl'";
+    const broken = withReadErrorContaining(raw, () => new Store(dir));
+    const diag = broken.readDiagnostics();
+    assertDiagnosticsRedacted(diag, dir, 'R33-18-B', ['alice']);
+    assert.ok(!String(diag.files.findings.errorMessage || '').includes('C:/Users'));
+  } finally {
+    rmTmp(dir);
+  }
+});
+
+test('R33-18-C POSIX /home 路径：不得泄露', () => {
+  const dir = mkTmp('r18c');
+  try {
+    const raw = "EACCES: permission denied, open '/home/alice/proj/.zonghen/findings.jsonl'";
+    const broken = withReadErrorContaining(raw, () => new Store(dir));
+    assertDiagnosticsRedacted(broken.readDiagnostics(), dir, 'R33-18-C', ['alice']);
+  } finally {
+    rmTmp(dir);
+  }
+});
+
+test('R33-18-D macOS /Users 路径：不得泄露', () => {
+  const dir = mkTmp('r18d');
+  try {
+    const raw = "EACCES: permission denied, open '/Users/bob/proj/.zonghen/changes.jsonl'";
+    const broken = withReadErrorContaining(raw, () => new Store(dir));
+    assertDiagnosticsRedacted(broken.readDiagnostics(), dir, 'R33-18-D', ['bob']);
+  } finally {
+    rmTmp(dir);
+  }
+});
+
+test('R33-18-E 外部工作区路径：不得泄露盘符与项目目录名', () => {
+  const dir = mkTmp('r18e');
+  try {
+    const raw =
+      "EACCES: permission denied, open 'D:\\App\\OtherProject\\ZongHen\\.zonghen\\findings.jsonl'";
+    const broken = withReadErrorContaining(raw, () => new Store(dir));
+    const diag = broken.readDiagnostics();
+    assertDiagnosticsRedacted(diag, dir, 'R33-18-E', ['OtherProject', 'D:\\App']);
+    assert.ok(!JSON.stringify(diag).includes('OtherProject'), '项目目录名必须被脱敏');
+  } finally {
+    rmTmp(dir);
+  }
+});
+
+test('R33-18-F 嵌套诊断字段：files / errors 逐层扫描均不泄露', () => {
+  const dir = mkTmp('r18f');
+  try {
+    fs.writeFileSync(
+      path.join(dir, 'findings.jsonl'),
+      '{"id":"f1"}\n{broken\n{"id":"f2"}\n[1,2\n',
+      'utf8',
+    );
+    const store = new Store(dir);
+    const diag = store.readDiagnostics();
+    assertDiagnosticsRedacted(diag, dir, 'R33-18-F');
+    for (const text of collectStrings({ files: diag.files, errors: diag.errors })) {
+      assert.equal(path.isAbsolute(text), false, `嵌套字符串不得是绝对路径：${text}`);
+      assert.ok(!text.includes(path.sep + 'findings.jsonl'), '只允许文件名，不允许拼目录');
+    }
+  } finally {
+    rmTmp(dir);
+  }
+});
+
+test('R33-18-G 错误消息带绝对路径：脱敏同时保留错误码与占位符', () => {
+  const dir = mkTmp('r18g');
+  try {
+    const raw =
+      "EBUSY: resource busy or locked, open 'C:\\Users\\alice\\AppData\\Roaming\\ZongHen\\.zonghen\\findings.jsonl'";
+    const broken = withReadErrorContaining(raw, () => new Store(dir));
+    const diag = broken.readDiagnostics();
+    const message = String(diag.files.findings.errorMessage || '');
+    assert.ok(message.includes('<path>'), `错误消息必须留占位符：${message}`);
+    assert.equal(diag.files.findings.errorCode, 'EACCES', '错误码必须保留');
+    assertDiagnosticsRedacted(diag, dir, 'R33-18-G', ['alice', 'AppData']);
+  } finally {
+    rmTmp(dir);
+  }
+});
+
+test('R33-18-H 正常诊断信息：保留有效状态且不再输出 dataDirName', () => {
+  const dir = mkTmp('r18h');
+  try {
+    fs.writeFileSync(path.join(dir, 'findings.jsonl'), '', 'utf8');
+    fs.writeFileSync(path.join(dir, 'changes.jsonl'), '', 'utf8');
+    const store = new Store(dir);
+    const diag = store.readDiagnostics();
+    assertDiagnosticsRedacted(diag, dir, 'R33-18-H');
+    assert.equal(diag.dataDir, '<path>', 'dataDir 必须是固定占位符');
+    assert.equal('dataDirName' in diag, false, 'dataDirName 属于不必要的信息暴露，必须移除');
+    assert.equal(diag.degraded, false);
+    assert.equal(diag.writable, true);
+    assert.equal(diag.storeState, STORE_STATE.READY);
+    assert.equal(diag.findings, STORE_READ_STATE.READABLE);
+    assert.equal(diag.changes, STORE_READ_STATE.READABLE);
+  } finally {
+    rmTmp(dir);
+  }
+});
+
+test('R33-18-I Store degraded 状态：诊断仍可用且不泄露路径', () => {
+  const dir = mkTmp('r18i');
+  try {
+    const broken = withReadErrorWithPath('EACCES', () => new Store(dir));
+    const diag = broken.readDiagnostics();
+    assert.equal(diag.degraded, true);
+    assert.equal(diag.writable, false);
+    assert.equal(diag.storeState, STORE_STATE.DEGRADED_READ_FAILED);
+    assertDiagnosticsRedacted(diag, dir, 'R33-18-I');
+    assert.equal(diag.dataDir, '<path>');
+  } finally {
+    rmTmp(dir);
+  }
+});
+
+test('R33-18-J 原有 R33 诊断能力不回归：字段语义与定位能力保持', () => {
+  const dir = mkTmp('r18j');
+  try {
+    const store = new Store(dir);
+    const diag = store.readDiagnostics();
+    for (const key of [
+      'dataDir',
+      'findings',
+      'changes',
+      'degraded',
+      'storeState',
+      'writable',
+      'files',
+      'errors',
+      'indexed',
+    ]) {
+      assert.ok(key in diag, `诊断字段缺失：${key}`);
+    }
+    assert.equal(diag.findings, STORE_READ_STATE.MISSING);
+    assert.equal(diag.changes, STORE_READ_STATE.MISSING);
+    assert.equal(diag.indexed.findings, 0);
+    assert.equal(diag.indexed.changes, 0);
+    assertDiagnosticsRedacted(diag, dir, 'R33-18-J');
+
+    // 坏数据仍能定位：basename + 行号 + 字节偏移 + 错误码都在
+    fs.writeFileSync(path.join(dir, 'findings.jsonl'), '{"id":"f1"}\n{broken\n', 'utf8');
+    const bad = new Store(dir).readDiagnostics();
+    assert.equal(bad.files.findings.file, 'findings.jsonl', 'basename 必须保留');
+    assert.equal(bad.files.findings.errorCode, STORE_RECORD_ERROR.INVALID_JSON);
+    assert.equal(typeof bad.files.findings.line, 'number');
+    assert.equal(typeof bad.files.findings.byteOffset, 'number');
+    assertDiagnosticsRedacted(bad, dir, 'R33-18-J 坏数据');
+  } finally {
+    rmTmp(dir);
+  }
+});
+
+/* ===================== R33-19：含空格路径的完整脱敏 =====================
+ * R33-18 的用例只用了不带空格的固定路径。旧实现用 `[^\s'"]` 取路径主体，
+ * 一遇空格就停：`D:\My Projects\ZongHen\data.jsonl` 只脱敏到 `D:\My`，
+ * 后半段（项目名、用户名尾段、共享名）照样进了诊断响应。
+ *
+ * 以下用例锁定修复后的行为，全部经真实 Store.readDiagnostics() 调用链：
+ * 路径整段换成 <path>；路径之后的普通错误描述原样保留；不含路径的普通文本不被误伤。
+ */
+
+/** 让 Store 读取失败并在诊断里留下指定原始消息，返回脱敏后的 errorMessage */
+function probeReadErrorMessage(rawMessage, tag) {
+  const dir = mkTmp(tag);
+  try {
+    const broken = withReadErrorContaining(rawMessage, () => new Store(dir));
+    const diag = broken.readDiagnostics();
+    const message = String(diag.files.findings.errorMessage || '');
+    assertNoAbsolutePath(diag, dir, `R33-19 ${tag}`);
+    assert.equal(diag.dataDir, '<path>', 'dataDir 必须保持占位符');
+    assert.equal(diag.files.findings.errorCode, 'EACCES', '错误码必须保留');
+    return message;
+  } finally {
+    rmTmp(dir);
+  }
+}
+
+test('R33-19-A Windows 盘符 + 含空格用户目录：整段脱敏', () => {
+  const raw = "EACCES: permission denied, open 'C:\\Users\\John Doe\\AppData\\Roaming\\ZongHen\\data.jsonl'";
+  const message = probeReadErrorMessage(raw, 'r19a');
+  assert.ok(message.includes('<path>'), `应保留占位符：${message}`);
+  assert.ok(!message.includes('John Doe'), `不得泄露含空格用户名：${message}`);
+  assert.ok(!message.includes('John'), `不得泄露用户名首段：${message}`);
+  assert.ok(!message.includes('AppData'), `不得泄露路径后半段：${message}`);
+  assert.ok(!message.includes('ZongHen'), `不得泄露项目目录名：${message}`);
+  assert.ok(!message.includes('data.jsonl'), `不得泄露文件名：${message}`);
+  assert.ok(message.includes('permission denied'), `普通错误描述必须保留：${message}`);
+});
+
+test('R33-19-B Windows 项目目录含空格：不得只脱敏到空格前', () => {
+  const raw = "EACCES: permission denied, open 'D:\\My Projects\\ZongHen\\findings.jsonl'";
+  const message = probeReadErrorMessage(raw, 'r19b');
+  assert.ok(!message.includes('My Projects'), `不得泄露含空格目录：${message}`);
+  assert.ok(!message.includes('Projects'), `不得泄露空格后的目录段：${message}`);
+  assert.ok(!message.includes('ZongHen'), `不得泄露项目目录名：${message}`);
+  assert.ok(message.includes('<path>'), `应保留占位符：${message}`);
+  assert.ok(message.includes('EACCES'), `错误码语义必须保留：${message}`);
+});
+
+test('R33-19-C Windows 正斜杠盘符 + 含空格：同样整段脱敏', () => {
+  const raw = "EACCES: permission denied, open 'C:/Users/John Doe/ZongHen/changes.jsonl'";
+  const message = probeReadErrorMessage(raw, 'r19c');
+  assert.ok(!message.includes('John Doe'), `不得泄露含空格用户名：${message}`);
+  assert.ok(!message.includes('ZongHen'), `不得泄露项目目录名：${message}`);
+  assert.ok(!message.includes('changes.jsonl'), `不得泄露文件名：${message}`);
+  assert.ok(message.includes('<path>'), `应保留占位符：${message}`);
+});
+
+test('R33-19-D UNC 共享名含空格：主机与共享名都不得外泄', () => {
+  const raw = "EACCES: permission denied, open '\\\\fileserver\\team share\\ZongHen\\data.jsonl'";
+  const message = probeReadErrorMessage(raw, 'r19d');
+  assert.ok(!message.includes('fileserver'), `不得泄露主机名：${message}`);
+  assert.ok(!message.includes('team share'), `不得泄露含空格共享名：${message}`);
+  assert.ok(!message.includes('share'), `不得泄露共享名尾段：${message}`);
+  assert.ok(!message.includes('\\\\'), `不得残留 UNC 前缀：${message}`);
+  assert.ok(message.includes('<path>'), `应保留占位符：${message}`);
+});
+
+test('R33-19-E UNC IP 共享 + 含空格目录：整段脱敏', () => {
+  const raw = "EACCES: permission denied, open '\\\\192.168.1.10\\shared folder\\findings.jsonl'";
+  const message = probeReadErrorMessage(raw, 'r19e');
+  assert.ok(!message.includes('192.168.1.10'), `不得泄露主机 IP：${message}`);
+  assert.ok(!message.includes('shared folder'), `不得泄露含空格共享名：${message}`);
+  assert.ok(!message.includes('192.168'), `不得残留 IP 片段：${message}`);
+  assert.ok(message.includes('<path>'), `应保留占位符：${message}`);
+});
+
+test('R33-19-F POSIX /home + 含空格用户名：整段脱敏', () => {
+  const raw = "EACCES: permission denied, open '/home/user name/.zonghen/findings.jsonl'";
+  const message = probeReadErrorMessage(raw, 'r19f');
+  assert.ok(!message.includes('user name'), `不得泄露含空格用户名：${message}`);
+  assert.ok(!message.includes('/home'), `不得泄露 POSIX 根段：${message}`);
+  assert.ok(!message.includes('.zonghen'), `不得泄露数据目录名：${message}`);
+  assert.ok(message.includes('permission denied'), `普通错误描述必须保留：${message}`);
+});
+
+test('R33-19-G POSIX /root 与 /tmp 含空格目录：分别脱敏', () => {
+  const rootMsg = probeReadErrorMessage("EACCES: permission denied, open '/root/private data/store.jsonl'", 'r19g1');
+  assert.ok(!rootMsg.includes('private data'), `/root 路径不得泄露目录：${rootMsg}`);
+  assert.ok(!rootMsg.includes('/root'), `/root 路径不得泄露根段：${rootMsg}`);
+
+  const tmpMsg = probeReadErrorMessage("EACCES: permission denied, open '/tmp/zonghen test/findings.jsonl'", 'r19g2');
+  assert.ok(!tmpMsg.includes('zonghen test'), `/tmp 路径不得泄露目录：${tmpMsg}`);
+  assert.ok(!tmpMsg.includes('/tmp'), `/tmp 路径不得泄露根段：${tmpMsg}`);
+});
+
+test('R33-19-H macOS /private/var 含空格：整段脱敏', () => {
+  const raw = "EACCES: permission denied, open '/private/var/folders/user name/data.jsonl'";
+  const message = probeReadErrorMessage(raw, 'r19h');
+  assert.ok(!message.includes('user name'), `不得泄露含空格目录：${message}`);
+  assert.ok(!message.includes('/private'), `不得泄露 macOS 根段：${message}`);
+  assert.ok(message.includes('<path>'), `应保留占位符：${message}`);
+});
+
+test('R33-19-I 反斜杠与斜杠混用：不得残留后半段', () => {
+  const first = probeReadErrorMessage("EACCES: permission denied, open 'D:\\Projects/My Project\\ZongHen/data.jsonl'", 'r19i1');
+  assert.ok(!first.includes('My Project'), `混合斜杠 1 不得泄露目录：${first}`);
+  assert.ok(!first.includes('ZongHen'), `混合斜杠 1 不得泄露项目名：${first}`);
+
+  const second = probeReadErrorMessage("EACCES: permission denied, open 'C:/Users/John Doe\\Desktop/project/data.jsonl'", 'r19i2');
+  assert.ok(!second.includes('John Doe'), `混合斜杠 2 不得泄露用户名：${second}`);
+  assert.ok(!second.includes('Desktop'), `混合斜杠 2 不得泄露目录：${second}`);
+});
+
+test('R33-19-J 未加引号且路径后紧跟描述：描述必须保留', () => {
+  const raw = 'Failed to open D:\\My Projects\\ZongHen\\data.jsonl because access was denied';
+  const message = probeReadErrorMessage(raw, 'r19j');
+  assert.ok(!message.includes('My Projects'), `不得泄露含空格目录：${message}`);
+  assert.ok(!message.includes('ZongHen'), `不得泄露项目目录名：${message}`);
+  assert.ok(!message.includes('data.jsonl'), `不得泄露文件名：${message}`);
+  assert.ok(message.includes('Failed to open'), `前置描述必须保留：${message}`);
+  assert.ok(message.includes('because access was denied'), `后续描述必须保留：${message}`);
+});
+
+test('R33-19-K 路径结束边界：行末、括号、逗号、分号都不能带残段', () => {
+  const atEnd = probeReadErrorMessage('Failed to open D:\\My Projects\\ZongHen\\data.jsonl', 'r19k1');
+  assert.ok(!atEnd.includes('My Projects'), `行末路径不得泄露：${atEnd}`);
+
+  const inParens = probeReadErrorMessage('(D:\\My Projects\\ZongHen\\data.jsonl) is locked', 'r19k2');
+  assert.ok(!inParens.includes('My Projects'), `括号内路径不得泄露：${inParens}`);
+  assert.ok(inParens.includes(') is locked'), `括号后的描述必须保留：${inParens}`);
+
+  const comma = probeReadErrorMessage('open /home/user name/data.jsonl, then retry', 'r19k3');
+  assert.ok(!comma.includes('user name'), `逗号前路径不得泄露：${comma}`);
+  assert.ok(comma.includes(', then retry'), `逗号后的描述必须保留：${comma}`);
+
+  const semicolon = probeReadErrorMessage('open /home/user name/data.jsonl; retry later', 'r19k4');
+  assert.ok(!semicolon.includes('user name'), `分号前路径不得泄露：${semicolon}`);
+  assert.ok(semicolon.includes('; retry later'), `分号后的描述必须保留：${semicolon}`);
+});
+
+test('R33-19-L 同一条消息里的多条路径：逐条脱敏且连接词保留', () => {
+  const drive = probeReadErrorMessage('open D:\\a\\b.jsonl and D:\\c\\d.jsonl failed', 'r19l1');
+  assert.ok(!drive.includes('b.jsonl'), `盘符多路径不得泄露：${drive}`);
+  assert.ok(!drive.includes('d.jsonl'), `盘符多路径不得泄露：${drive}`);
+  assert.ok(drive.includes('and'), `连接词必须保留：${drive}`);
+  assert.ok(drive.includes('failed'), `结束描述必须保留：${drive}`);
+
+  const posix = probeReadErrorMessage('read /home/user name/a.jsonl and /root/b.jsonl failed', 'r19l2');
+  assert.ok(!posix.includes('user name'), `POSIX 多路径不得泄露：${posix}`);
+  assert.ok(!posix.includes('/root'), `POSIX 多路径不得泄露：${posix}`);
+  assert.ok(posix.includes('and'), `连接词必须保留：${posix}`);
+
+  const unc = probeReadErrorMessage('read \\\\srv\\team share\\a.jsonl then \\\\srv\\b\\c.jsonl', 'r19l3');
+  assert.ok(!unc.includes('team share'), `UNC 多路径不得泄露：${unc}`);
+  assert.ok(!unc.includes('srv'), `UNC 多路径不得泄露主机：${unc}`);
+  assert.ok(unc.includes('then'), `连接词必须保留：${unc}`);
+});
+
+test('R33-19-M file:// 与相对路径：前缀不得留下残形', () => {
+  const fileDrive = probeReadErrorMessage("ENOENT: no such file or directory, open 'file://C:/Users/John Doe/data.jsonl'", 'r19m1');
+  assert.ok(!fileDrive.includes('John Doe'), `file:// 盘符不得泄露：${fileDrive}`);
+  assert.ok(!fileDrive.includes('file://'), `不得残留 file:// 前缀：${fileDrive}`);
+  assert.ok(fileDrive.includes('ENOENT'), `错误码语义必须保留：${fileDrive}`);
+
+  const filePosix = probeReadErrorMessage("ENOENT: no such file or directory, open 'file:///home/alice/data.jsonl'", 'r19m2');
+  assert.ok(!filePosix.includes('alice'), `file:/// POSIX 不得泄露：${filePosix}`);
+  assert.ok(!filePosix.includes('file:'), `不得残留 file: 前缀：${filePosix}`);
+
+  const parent = probeReadErrorMessage("EACCES: permission denied, open '../private/data.jsonl'", 'r19m3');
+  assert.ok(!parent.includes('private'), `../ 相对路径不得泄露：${parent}`);
+
+  const current = probeReadErrorMessage("EACCES: permission denied, open './temp/store.jsonl'", 'r19m4');
+  assert.ok(!current.includes('store.jsonl'), `./ 相对路径不得泄露：${current}`);
+});
+
+test('R33-19-N 反例：普通错误文本不得被误伤', () => {
+  const cases = [
+    'C: drive information is unavailable',
+    'file format is invalid',
+    'The file: configuration.json is missing',
+    'The user name contains spaces',
+    'The directory is not accessible',
+    'Permission denied while opening configuration file',
+  ];
+  for (const raw of cases) {
+    const message = probeReadErrorMessage(raw, `r19n${cases.indexOf(raw)}`);
+    assert.equal(message, raw, `普通错误文本被改写：${raw} → ${message}`);
+  }
+});
+
+test('R33-19-O 中文与 Unicode 路径、连续空格：路径脱敏而中文描述保留', () => {
+  const zh = probeReadErrorMessage('读取失败：/home/用户 名/数据/store.jsonl 不可用', 'r19o1');
+  assert.ok(!zh.includes('用户 名'), `中文路径不得泄露：${zh}`);
+  assert.ok(!zh.includes('store.jsonl'), `中文路径文件名不得泄露：${zh}`);
+  assert.ok(zh.includes('读取失败'), `中文前置描述必须保留：${zh}`);
+  assert.ok(zh.includes('不可用'), `中文后续描述必须保留：${zh}`);
+
+  const spaces = probeReadErrorMessage("EACCES: permission denied, open 'D:\\My   Projects\\ZongHen\\data.jsonl'", 'r19o2');
+  assert.ok(!spaces.includes('Projects'), `连续空格目录不得泄露：${spaces}`);
+  assert.ok(!spaces.includes('ZongHen'), `连续空格路径后续段不得泄露：${spaces}`);
+  assert.ok(spaces.includes('permission denied'), `普通错误描述必须保留：${spaces}`);
+});
+
+/* ===================== R33-20：路径内部合法标点（R33-P2-3） =====================
+ * 括号、方括号、逗号、分号都是合法文件名字符。旧 token 把它们一律当边界，
+ * 结果只脱敏到第一个标点为止，项目名尾段、文件名照样进诊断响应。
+ * 以下用例全部经真实 Store.readDiagnostics() 调用链，并同时锁定「路径之外的内容必须保留」。
+ */
+
+test('R33-20-A Windows 路径包含圆括号：整段脱敏', () => {
+  const raw = "EACCES: permission denied, open 'D:\\Projects (old)\\ZongHen\\data.jsonl'";
+  const message = probeReadErrorMessage(raw, 'r20a');
+  assert.equal(message, 'EACCES: permission denied, open <path>', `圆括号路径必须整段脱敏：${message}`);
+});
+
+test('R33-20-B Windows 路径包含方括号：整段脱敏', () => {
+  const message = probeReadErrorMessage('open D:\\Projects [backup]\\ZongHen\\data.jsonl', 'r20b');
+  assert.equal(message, 'open <path>', `方括号路径必须整段脱敏：${message}`);
+});
+
+test('R33-20-C Windows 路径包含逗号：整段脱敏', () => {
+  const message = probeReadErrorMessage('open D:\\Projects, old\\ZongHen\\data.jsonl', 'r20c');
+  assert.equal(message, 'open <path>', `含逗号路径必须整段脱敏：${message}`);
+});
+
+test('R33-20-D Windows 路径包含分号：整段脱敏', () => {
+  const message = probeReadErrorMessage('open D:\\Projects;old\\ZongHen\\data.jsonl', 'r20d');
+  assert.equal(message, 'open <path>', `含分号路径必须整段脱敏：${message}`);
+});
+
+test('R33-20-E UNC 路径包含圆括号：整段脱敏', () => {
+  const message = probeReadErrorMessage('open \\\\srv\\share (old)\\a.jsonl', 'r20e');
+  assert.equal(message, 'open <path>', `UNC 圆括号路径必须整段脱敏：${message}`);
+});
+
+test('R33-20-F UNC 路径包含逗号和分号：整段脱敏', () => {
+  const message = probeReadErrorMessage('open \\\\srv\\share, old;team\\a.jsonl', 'r20f');
+  assert.equal(message, 'open <path>', `UNC 含逗号分号路径必须整段脱敏：${message}`);
+});
+
+test('R33-20-G POSIX 路径包含括号：整段脱敏', () => {
+  const message = probeReadErrorMessage('open /tmp/proj (old)/data.jsonl', 'r20g');
+  assert.equal(message, 'open <path>', `POSIX 圆括号路径必须整段脱敏：${message}`);
+});
+
+test('R33-20-H POSIX 路径包含方括号：整段脱敏', () => {
+  const message = probeReadErrorMessage('open /tmp/proj [backup]/data.jsonl', 'r20h');
+  assert.equal(message, 'open <path>', `POSIX 方括号路径必须整段脱敏：${message}`);
+});
+
+test('R33-20-I POSIX 路径包含逗号和分号：整段脱敏', () => {
+  const message = probeReadErrorMessage('open /tmp/proj, old;x/data.jsonl', 'r20i');
+  assert.equal(message, 'open <path>', `POSIX 含逗号分号路径必须整段脱敏：${message}`);
+});
+
+test('R33-20-J 路径后跟逗号及错误描述：路径脱敏，描述保留', () => {
+  const message = probeReadErrorMessage('open D:\\a\\b.jsonl, permission denied', 'r20j');
+  assert.equal(message, 'open <path>, permission denied', `逗号属于句子而不是路径：${message}`);
+});
+
+test('R33-20-K 路径后跟括号描述：路径脱敏，描述保留', () => {
+  const message = probeReadErrorMessage('open D:\\a\\b.jsonl (EACCES)', 'r20k');
+  assert.equal(message, 'open <path> (EACCES)', `括号描述必须保留：${message}`);
+});
+
+test('R33-20-L 同一消息存在多条标点路径：全部脱敏', () => {
+  const message = probeReadErrorMessage('open D:\\a\\b.jsonl and D:\\c\\d (1).jsonl failed', 'r20l');
+  assert.equal(message, 'open <path> and <path> failed', `多条标点路径必须逐条脱敏：${message}`);
+});
+
+/* ===================== R33-21：单级 POSIX 绝对路径（R33-P2-4） =====================
+ * 旧规则要求「至少一级目录 + 末段」，`/root`、`/tmp`、`/etc`、`/private` 这类单级绝对路径
+ * 完全匹配不到，原样进诊断响应。以下锁定单级、目录结尾、含空格末段与 URL 反例。
+ */
+
+test('R33-21-A 单级 POSIX 路径 /root：完整脱敏', () => {
+  const message = probeReadErrorMessage('open /root', 'r21a');
+  assert.equal(message, 'open <path>', `/root 必须完整脱敏：${message}`);
+});
+
+test('R33-21-B 单级 POSIX 路径 /tmp：完整脱敏', () => {
+  const message = probeReadErrorMessage('open /tmp', 'r21b');
+  assert.equal(message, 'open <path>', `/tmp 必须完整脱敏：${message}`);
+});
+
+test('R33-21-C 单级 POSIX 路径 /etc：完整脱敏', () => {
+  const message = probeReadErrorMessage('open /etc', 'r21c');
+  assert.equal(message, 'open <path>', `/etc 必须完整脱敏：${message}`);
+});
+
+test('R33-21-D 单级 POSIX 路径 /private：完整脱敏', () => {
+  const message = probeReadErrorMessage('open /private', 'r21d');
+  assert.equal(message, 'open <path>', `/private 必须完整脱敏：${message}`);
+});
+
+test('R33-21-E 目录形式 /root/：按目录整体脱敏', () => {
+  const message = probeReadErrorMessage('open /root/', 'r21e');
+  assert.equal(message, 'open <path>', `/root/ 必须按目录整体脱敏：${message}`);
+});
+
+test('R33-21-F /tmp 下含空格目录：完整脱敏', () => {
+  const message = probeReadErrorMessage('open /tmp/project backup', 'r21f');
+  assert.equal(message, 'open <path>', `含空格目录必须完整脱敏：${message}`);
+});
+
+test('R33-21-G /home 下含空格用户名：完整脱敏', () => {
+  const message = probeReadErrorMessage('open /home/John Doe', 'r21g');
+  assert.equal(message, 'open <path>', `含空格用户名必须完整脱敏：${message}`);
+});
+
+test('R33-21-H 单级路径后跟错误描述：描述保留', () => {
+  const message = probeReadErrorMessage('open /root: permission denied', 'r21h');
+  assert.equal(message, 'open <path>: permission denied', `单级路径后的描述必须保留：${message}`);
+});
+
+test('R33-21-I 单级路径与多级路径混合：全部脱敏', () => {
+  const message = probeReadErrorMessage('open /root and /home/John Doe/ZongHen', 'r21i');
+  assert.equal(message, 'open <path> and <path>', `单级与多级路径必须都脱敏：${message}`);
+
+  const withTail = probeReadErrorMessage('read /root/a.jsonl then /home/John Doe/b.jsonl failed', 'r21i2');
+  assert.equal(withTail, 'read <path> then <path> failed', `末段带扩展名时描述必须保留：${withTail}`);
+});
+
+test('R33-21-J URL 路径反例：不得误伤', () => {
+  const cases = ['GET https://example.com/api/test', 'http://localhost:3000/health'];
+  for (const raw of cases) {
+    const dir = mkTmp(`r21j${cases.indexOf(raw)}`);
+    try {
+      const broken = withReadErrorContaining(raw, () => new Store(dir));
+      const diag = broken.readDiagnostics();
+      const message = String(diag.files.findings.errorMessage || '');
+      // URL 里的 `s:/`、`p:/` 会被 assertNoAbsolutePath 的盘符规则误判成绝对路径，
+      // 这里直接比对脱敏结果本身，不套用那个粗粒度辅助断言（helper 不改动，避免影响其它用例）。
+      assert.equal(message, raw, `URL 不得被当成文件系统路径：${raw} → ${message}`);
+      assert.ok(!JSON.stringify(diag).includes(dir), '诊断不得包含真实数据目录');
+    } finally {
+      rmTmp(dir);
+    }
+  }
+});
+
+test('R33-21-K 连续调用一致性：g 正则不得因 lastIndex 产生漂移', () => {
+  const raw = 'open D:\\Projects (old)\\ZongHen\\data.jsonl, permission denied';
+  const first = probeReadErrorMessage(raw, 'r21k1');
+  const second = probeReadErrorMessage(raw, 'r21k2');
+  const third = probeReadErrorMessage(raw, 'r21k3');
+  assert.equal(first, 'open <path>, permission denied', `首次调用结果不符：${first}`);
+  assert.equal(second, first, `第二次调用必须与第一次一致：${second}`);
+  assert.equal(third, first, `第三次调用必须与第一次一致：${third}`);
+});
+
+test('R33-21-L 单级 POSIX 脱敏后诊断对象字段完整', () => {
+  const dir = mkTmp('r21l');
+  try {
+    const broken = withReadErrorContaining('open /root/data.jsonl', () => new Store(dir));
+    const diag = broken.readDiagnostics();
+    assertNoAbsolutePath(diag, dir, 'R33-21-L');
+    assert.equal(diag.dataDir, '<path>', 'dataDir 必须为占位符');
+    assert.equal(typeof diag.storeState, 'string', 'storeState 字段必须保留');
+    assert.ok(diag.files && typeof diag.files === 'object', 'files 字段必须保留');
+    assert.equal(diag.files.findings.errorCode, 'EACCES', 'errorCode 必须保留');
+    assert.equal(typeof diag.files.findings.errorMessage, 'string', 'errorMessage 必须保留');
+    assert.ok(Object.prototype.hasOwnProperty.call(diag.files.findings, 'line'), 'line 字段必须保留');
+    assert.ok(Object.prototype.hasOwnProperty.call(diag.files.findings, 'state'), 'files[].state 必须保留');
+    assert.ok(!JSON.stringify(diag).includes('/root'), `单级 POSIX 路径不得泄露：${JSON.stringify(diag)}`);
+  } finally {
+    rmTmp(dir);
+  }
+});
+
+test('R33-21-M 普通文本与词内斜杠反例：不得误伤', () => {
+  const cases = [
+    'C: drive is unavailable',
+    'file format is invalid',
+    'file: configuration.json',
+    'application/json',
+    'language/javascript',
+    'permission denied',
+  ];
+  cases.forEach((raw, idx) => {
+    const message = probeReadErrorMessage(raw, `r21m${idx}`);
+    assert.equal(message, raw, `普通文本不得被脱敏：${raw} → ${message}`);
+  });
+});
+
+/* ===================== R33-22：末段内部标点与句尾标点（R33-P2-3 第三次修复） =====================
+ * 第二次修复只覆盖了「末段以扩展名收尾」的标点场景。无扩展名的末段（`report,secret`、
+ * `report(foo)`、`report[backup]`）仍在第一个标点处截断，尾部 `,secret`、`)`、`]` 照样进诊断响应。
+ * 下面锁定「标点成对或成串出现时属于路径，孤立句尾标点属于句子」的行为，全部经真实调用链。
+ */
+
+test('R33-22-A Windows 无扩展名末段含逗号：整段脱敏', () => {
+  const message = probeReadErrorMessage('open D:\\data\\report,secret', 'r22a');
+  assert.equal(message, 'open <path>', `末段逗号必须并入路径：${message}`);
+});
+
+test('R33-22-B Windows 无扩展名末段含分号：整段脱敏', () => {
+  const message = probeReadErrorMessage('open D:\\data\\report;secret', 'r22b');
+  assert.equal(message, 'open <path>', `末段分号必须并入路径：${message}`);
+});
+
+test('R33-22-C Windows 无扩展名末段含圆括号：整段脱敏', () => {
+  const bare = probeReadErrorMessage('open D:\\data\\report(foo)', 'r22c1');
+  assert.equal(bare, 'open <path>', `末段圆括号必须并入路径：${bare}`);
+
+  const deep = probeReadErrorMessage('open D:\\Projects\\report(final)', 'r22c2');
+  assert.equal(deep, 'open <path>', `多级目录下末段圆括号必须并入路径：${deep}`);
+});
+
+test('R33-22-D Windows 无扩展名末段含方括号：整段脱敏', () => {
+  const bare = probeReadErrorMessage('open D:\\data\\report[foo]', 'r22d1');
+  assert.equal(bare, 'open <path>', `末段方括号必须并入路径：${bare}`);
+
+  const deep = probeReadErrorMessage('open D:\\Projects\\report[backup]', 'r22d2');
+  assert.equal(deep, 'open <path>', `多级目录下末段方括号必须并入路径：${deep}`);
+});
+
+test('R33-22-E Windows 含空格目录与末段标点同时出现：整段脱敏', () => {
+  const comma = probeReadErrorMessage('open D:\\My Projects (old)\\ZongHen\\data,secret', 'r22e1');
+  assert.equal(comma, 'open <path>', `含空格目录与末段逗号必须整体脱敏：${comma}`);
+
+  const semi = probeReadErrorMessage('open D:\\My Projects [backup]\\ZongHen\\data;secret', 'r22e2');
+  assert.equal(semi, 'open <path>', `含空格目录与末段分号必须整体脱敏：${semi}`);
+});
+
+test('R33-22-F UNC 无扩展名末段标点：整段脱敏', () => {
+  const cases = [
+    'open \\\\server\\share\\report,secret',
+    'open \\\\server\\share\\report;secret',
+    'open \\\\server\\share\\report(final)',
+    'open \\\\server\\share\\report[backup]',
+  ];
+  cases.forEach((raw, idx) => {
+    const message = probeReadErrorMessage(raw, `r22f${idx}`);
+    assert.equal(message, 'open <path>', `UNC 末段标点必须整体脱敏：${raw} -> ${message}`);
+  });
+});
+
+test('R33-22-G UNC 含空格共享名与末段逗号：整段脱敏', () => {
+  const message = probeReadErrorMessage('open \\\\192.168.1.10\\Project Data\\report,secret', 'r22g');
+  assert.equal(message, 'open <path>', `含空格共享名与末段逗号必须整体脱敏：${message}`);
+});
+
+test('R33-22-H POSIX 无扩展名末段含逗号与分号：整段脱敏', () => {
+  const comma = probeReadErrorMessage('open /home/user/report,secret', 'r22h1');
+  assert.equal(comma, 'open <path>', `POSIX 末段逗号必须整体脱敏：${comma}`);
+
+  const semi = probeReadErrorMessage('open /home/user/report;secret', 'r22h2');
+  assert.equal(semi, 'open <path>', `POSIX 末段分号必须整体脱敏：${semi}`);
+});
+
+test('R33-22-I POSIX 无扩展名末段含括号与方括号：整段脱敏', () => {
+  const paren = probeReadErrorMessage('open /home/user/report(final)', 'r22i1');
+  assert.equal(paren, 'open <path>', `POSIX 末段圆括号必须整体脱敏：${paren}`);
+
+  const bracket = probeReadErrorMessage('open /home/user/report[backup]', 'r22i2');
+  assert.equal(bracket, 'open <path>', `POSIX 末段方括号必须整体脱敏：${bracket}`);
+});
+
+test('R33-22-J POSIX 含空格目录与末段标点同时出现：整段脱敏', () => {
+  const paren = probeReadErrorMessage('open /tmp/My Project (old)/data.jsonl', 'r22j1');
+  assert.equal(paren, 'open <path>', `含空格目录与括号段必须整体脱敏：${paren}`);
+
+  const bracket = probeReadErrorMessage('open /tmp/My Project [backup]/data.jsonl', 'r22j2');
+  assert.equal(bracket, 'open <path>', `含空格目录与方括号段必须整体脱敏：${bracket}`);
+});
+
+test('R33-22-K 有扩展名路径后的句尾逗号：标点与描述都保留', () => {
+  const message = probeReadErrorMessage('D:\\data\\report.jsonl, permission denied', 'r22k');
+  assert.equal(message, '<path>, permission denied', `句尾逗号属于句子：${message}`);
+});
+
+test('R33-22-L 有扩展名路径后的括号与方括号描述：描述都保留', () => {
+  const paren = probeReadErrorMessage('D:\\Projects\\report.jsonl (permission denied)', 'r22l1');
+  assert.equal(paren, '<path> (permission denied)', `括号描述必须保留：${paren}`);
+
+  const bracket = probeReadErrorMessage('D:\\Projects\\report.jsonl [permission denied]', 'r22l2');
+  assert.equal(bracket, '<path> [permission denied]', `方括号描述必须保留：${bracket}`);
+});
+
+test('R33-22-M 多路径与连续标点：逐条脱敏且连接符保留', () => {
+  const mixed = probeReadErrorMessage('open D:\\Project (old)\\data,secret and /home/John Doe/report[backup]', 'r22m1');
+  assert.equal(mixed, 'open <path> and <path>', `混合平台多路径必须逐条脱敏：${mixed}`);
+
+  const cont = probeReadErrorMessage('open D:\\data\\report,secret; /tmp/project (old)/report[backup]', 'r22m2');
+  assert.equal(cont, 'open <path>; <path>', `连续标点分隔的多路径必须逐条脱敏：${cont}`);
+});
+
+test('R33-22-N 普通文本反例：标点不得被当成路径', () => {
+  const cases = [
+    'open report, secret',
+    'error: report; retry',
+    'see (permission denied)',
+    'C: drive is unavailable',
+  ];
+  cases.forEach((raw, idx) => {
+    const message = probeReadErrorMessage(raw, `r22n${idx}`);
+    assert.equal(message, raw, `普通文本被误改写：${raw} -> ${message}`);
+  });
+});
+
+/* ===================== R33-23：POSIX 连续空格路径（R33-P2-4 第三次修复） =====================
+ * 第二次修复后 `/My Folder` 只脱敏到 `/My`，`/tmp/a b c` 只脱敏到 `/tmp/a`，
+ * 空格之后的目录名与文件名继续出现在诊断响应里。以下锁定单级、多级、连续空格段的完整脱敏，
+ * 以及 URL 反例、描述不吞并、连续调用一致性。
+ */
+
+test('R33-23-A 单级 POSIX 路径：完整脱敏', () => {
+  const cases = ['open /root', 'open /tmp', 'open /etc', 'open /private'];
+  cases.forEach((raw, idx) => {
+    const message = probeReadErrorMessage(raw, `r23a${idx}`);
+    assert.equal(message, 'open <path>', `单级 POSIX 路径必须完整脱敏：${raw} -> ${message}`);
+  });
+});
+
+test('R33-23-B 单级 POSIX 文件名：完整脱敏', () => {
+  const message = probeReadErrorMessage('open /config.json', 'r23b');
+  assert.equal(message, 'open <path>', `单级文件路径必须完整脱敏：${message}`);
+});
+
+test('R33-23-C 单级 POSIX 路径含空格：完整脱敏', () => {
+  const cases = ['open /My Folder', 'open /Program Data', 'open /report backup'];
+  cases.forEach((raw, idx) => {
+    const message = probeReadErrorMessage(raw, `r23c${idx}`);
+    assert.equal(message, 'open <path>', `含空格单级路径必须完整脱敏：${raw} -> ${message}`);
+  });
+});
+
+test('R33-23-D 单级 POSIX 路径含空格与文件名：完整脱敏', () => {
+  const message = probeReadErrorMessage('open /settings final.json', 'r23d');
+  assert.equal(message, 'open <path>', `含空格的文件名必须完整脱敏：${message}`);
+});
+
+test('R33-23-E 多级 POSIX 路径含连续空格目录：完整脱敏', () => {
+  const message = probeReadErrorMessage('open /tmp/a b c', 'r23e');
+  assert.equal(message, 'open <path>', `连续空格目录段必须完整脱敏：${message}`);
+});
+
+test('R33-23-F 多级 POSIX 路径含空格目录与文件名：完整脱敏', () => {
+  const spaced = probeReadErrorMessage('open /tmp/a b c/data.jsonl', 'r23f1');
+  assert.equal(spaced, 'open <path>', `空格目录下的文件必须完整脱敏：${spaced}`);
+
+  const mixed = probeReadErrorMessage('open /tmp/project backup/data.jsonl', 'r23f2');
+  assert.equal(mixed, 'open <path>', `空格目录名下的文件必须完整脱敏：${mixed}`);
+});
+
+test('R33-23-G 多级连续空格目录段：完整脱敏且描述保留', () => {
+  const message = probeReadErrorMessage('open /tmp/a b c/d e f/report.jsonl', 'r23g1');
+  assert.equal(message, 'open <path>', `连续多级空格目录必须完整脱敏：${message}`);
+
+  const withTail = probeReadErrorMessage('open /tmp/a b c/d e f/report.jsonl; retry', 'r23g2');
+  assert.equal(withTail, 'open <path>; retry', `路径后的分号描述必须保留：${withTail}`);
+});
+
+test('R33-23-H 用户名含空格的多级 POSIX 路径：完整脱敏', () => {
+  const single = probeReadErrorMessage('open /home/John Doe', 'r23h1');
+  assert.equal(single, 'open <path>', `/home 后含空格用户名必须完整脱敏：${single}`);
+
+  const deep = probeReadErrorMessage('open /home/John Doe/ZongHen', 'r23h2');
+  assert.equal(deep, 'open <path>', `含空格用户名的多级路径必须完整脱敏：${deep}`);
+});
+
+test('R33-23-I 括号目录与方括号文件名组合：完整脱敏', () => {
+  const message = probeReadErrorMessage('open /home/John Doe/Project (old)/report[backup].jsonl', 'r23i');
+  assert.equal(message, 'open <path>', `括号目录与方括号文件名必须整体脱敏：${message}`);
+});
+
+test('R33-23-J URL 与空格路径混合：URL 不得误伤', () => {
+  const cases = [
+    ['GET https://example.com/api/test', 'GET https://example.com/api/test'],
+    ['GET https://example.com/a b', 'GET https://example.com/a b'],
+    ['open /home/John Doe/ZongHen and https://example.com/api/test', 'open <path> and https://example.com/api/test'],
+    ['open /tmp/a b c then https://example.com/x', 'open <path> then https://example.com/x'],
+  ];
+  cases.forEach(([raw, expect], idx) => {
+    const dir = mkTmp(`r23j${idx}`);
+    try {
+      const broken = withReadErrorContaining(raw, () => new Store(dir));
+      const diag = broken.readDiagnostics();
+      const message = String(diag.files.findings.errorMessage || '');
+      // URL 里的 `s:/`、`p:/` 会被 assertNoAbsolutePath 的盘符规则误判成绝对路径，
+      // 这里直接比对脱敏结果本身，不套用那个粗粒度辅助断言（helper 不改动，避免影响其它用例）。
+      assert.equal(message, expect, `URL 混合场景脱敏不符：${raw} -> ${message}`);
+      assert.ok(!JSON.stringify(diag).includes(dir), '诊断不得包含真实数据目录');
+    } finally {
+      rmTmp(dir);
+    }
+  });
+});
+
+test('R33-23-K 连续调用一致性：g 正则不得因 lastIndex 产生漂移', () => {
+  const raw = 'open /tmp/a b c/d e f/report.jsonl';
+  const first = probeReadErrorMessage(raw, 'r23k1');
+  const second = probeReadErrorMessage(raw, 'r23k2');
+  const third = probeReadErrorMessage(raw, 'r23k3');
+  assert.equal(first, 'open <path>', `首次调用结果不符：${first}`);
+  assert.equal(second, first, `第二次调用必须与第一次一致：${second}`);
+  assert.equal(third, first, `第三次调用必须与第一次一致：${third}`);
+});
+
+test('R33-23-L 中文与 Unicode 空格路径：路径脱敏而中文描述保留', () => {
+  const message = probeReadErrorMessage('读取失败：/home/用户 名/数据/store.jsonl 不可用', 'r23l');
+  assert.ok(!message.includes('用户 名'), `中文路径不得泄露：${message}`);
+  assert.ok(!message.includes('store.jsonl'), `中文路径文件名不得泄露：${message}`);
+  assert.ok(message.includes('读取失败'), `中文前置描述必须保留：${message}`);
+  assert.ok(message.includes('不可用'), `中文后续描述必须保留：${message}`);
+});
+
+test('R33-23-M 空格路径后的错误描述不吞并，诊断字段保持完整', () => {
+  const desc = probeReadErrorMessage('open /tmp/My Project permission denied', 'r23m1');
+  assert.equal(desc, 'open <path> permission denied', `错误描述不得并入路径：${desc}`);
+
+  const single = probeReadErrorMessage('open /My Folder: permission denied', 'r23m2');
+  assert.equal(single, 'open <path>: permission denied', `单级空格路径后的描述必须保留：${single}`);
+
+  const multi = probeReadErrorMessage('open /home/John Doe/ZongHen: not found', 'r23m3');
+  assert.equal(multi, 'open <path>: not found', `多级空格路径后的描述必须保留：${multi}`);
+
+  const dir = mkTmp('r23m4');
+  try {
+    const broken = withReadErrorContaining('open /home/John Doe/ZongHen: not found', () => new Store(dir));
+    const diag = broken.readDiagnostics();
+    assert.equal(diag.dataDir, '<path>', 'dataDir 必须为占位符');
+    assert.equal(typeof diag.storeState, 'string', 'storeState 字段必须保留');
+    assert.ok(diag.files && typeof diag.files === 'object', 'files 字段必须保留');
+    assert.ok(Array.isArray(diag.errors), 'errors 字段必须保留为数组');
+    assert.equal(diag.files.findings.errorCode, 'EACCES', 'errorCode 必须保留');
+    assert.equal(diag.files.findings.errorMessage, 'open <path>: not found', 'errorMessage 必须已脱敏');
+    assert.ok(Object.prototype.hasOwnProperty.call(diag.files.findings, 'line'), 'line 字段必须保留');
+    assert.ok(Object.prototype.hasOwnProperty.call(diag.files.findings, 'state'), 'files[].state 必须保留');
+    assert.ok(!JSON.stringify(diag).includes(dir), '诊断不得包含真实数据目录');
+    assert.ok(!JSON.stringify(diag).includes('ZongHen'), '诊断不得包含路径尾段');
+  } finally {
+    rmTmp(dir);
+  }
+});

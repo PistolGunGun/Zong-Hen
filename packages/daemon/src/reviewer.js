@@ -11,7 +11,9 @@ import { createCostLedger } from './cost.js';
 import {
   PATH_POLICY,
   PATH_REJECT,
+  READ_REJECT,
   buildStructuredContext,
+  readVerifiedWorkspaceFile,
   renderStructuredContextForLlm,
   resolveWorkspacePath,
   sameWorkspacePath,
@@ -1330,14 +1332,11 @@ export function createReviewer({ config, store, onEvent }) {
       err.finding = finding;
       throw err;
     }
-    if (input.apply) {
-      // 只有真正落盘改代码才算一轮修复，纯预览不计数
-      finding =
-        store.bumpRepairAttempt(finding.id, {
-          by: input.agent || 'auto-fix',
-          reason: '应用自动修复补丁',
-        }) || finding;
-    }
+    // 注意：修复次数（repairAttempts）不在这里计数。
+    // 原实现只要 apply=true 就先记一次，导致「路径越界被拒」「安全读取失败」「补丁冲突」
+    // 这些一次都没改到代码的情况也会消耗轮次，几次失败后就被判为「修复轮次用尽」。
+    // 计数点下沉到真正写盘之前（见下方 recheck 之后的 bumpRepairAttempt），只在
+    // 路径校验、安全读取、补丁生成、写入前复算全部通过时才计入一轮。
     const rootPath = finding.rootPath || config.workspace;
     // R34：不能再用 path.join(rootPath, finding.file) 直接拼路径。
     // Finding 库里的路径本身不可信（可能被篡改、可能是历史遗留的越界值），
@@ -1387,21 +1386,45 @@ export function createReviewer({ config, store, onEvent }) {
     // 中间目录为仓库内链接时，real 已经是链接背后的真实路径，写入落在真实文件上。
     const abs = target.real;
 
-    // R34-NEW-1：读「修复前内容」同样先复算再读 —— 校验到读取之间目标可能已被换掉，
-    // 复算结果与校验时不一致就一次都不读，避免拿 A 的内容去算 B 的补丁。
-    const beforeResolved = resolveWorkspacePath(rootPath, finding.file);
-    if (!beforeResolved.ok || !sameWorkspacePath(beforeResolved.real, abs)) {
+    // R34-NEW-4：读「修复前内容」不能再用「先 resolve 一次、再用 readFileSync(abs) 读」。
+    // 那两步之间只共享一个路径字符串：校验时看的是「这串路径当时指向仓库内」，
+    // 读的时候整串路径会被重新解析一次，中间目录在这期间被换成指向工作区外的符号链接，
+    // readFileSync 就会读到仓库外的文件，并把它当作「修复前内容」送进 requestFix()。
+    // 因此改用 readVerifiedWorkspaceFile：open 的是已验证过的真实路径（POSIX 加 O_NOFOLLOW）、
+    // 打开后 fstat 核对文件身份、读完再复算一次真实目标。任一步失败都一次不读、不调 requestFix。
+    // 剩余窗口如实保留：Node 没有「目录句柄 + 相对名」的跨平台 API，Windows 也没有 O_NOFOLLOW，
+    // 「最后一次 realpath」到「open」之间始终存在窗口；这里保证的是「变了就不读」，
+    // 而不是宣称彻底消除了 TOCTOU。
+    const beforeRead = readVerifiedWorkspaceFile(rootPath, finding.file);
+    if (!beforeRead.ok) {
+      // 路径层面的拒绝沿用 403（与入口判定一致）；读阶段的消失/换目标/非普通文件属竞态，一律 409
+      const pathLevel = beforeRead.reason === READ_REJECT.PATH_REJECTED;
+      const err = httpError(
+        pathLevel ? 403 : 409,
+        `读取修复前内容失败，已中止自动修复：${finding.file}（${beforeRead.reason}` +
+          `${beforeRead.pathReason ? ` / ${beforeRead.pathReason}` : ''}` +
+          `${beforeRead.errorCode ? ` / ${beforeRead.errorCode}` : ''}）`,
+        pathLevel ? 'path_rejected' : 'path_changed',
+      );
+      err.finding = finding;
+      err.readReason = beforeRead.reason;
+      err.pathReason = beforeRead.pathReason;
+      err.errorCode = beforeRead.errorCode;
+      throw err;
+    }
+    // 真正被读到的文件必须仍是入口验证过的那个：real 变了说明读到的已经不是本次审查对象
+    if (!sameWorkspacePath(beforeRead.real, abs)) {
       const err = httpError(
         409,
-        `修复目标在校验后发生变化，已中止：${finding.file}` +
-          `${beforeResolved.ok ? '' : `（${beforeResolved.reason}）`}`,
+        `修复目标在校验后发生变化，已中止：${finding.file}`,
         'path_changed',
       );
       err.finding = finding;
+      err.readReason = READ_REJECT.PATH_CHANGED;
       throw err;
     }
 
-    const before = fs.readFileSync(abs, 'utf8');
+    const before = beforeRead.text;
     const plan = await requestFix(config, finding, before);
     if (!plan.edits.length) {
       return {
@@ -1450,6 +1473,18 @@ export function createReviewer({ config, store, onEvent }) {
       );
       err.finding = finding;
       throw err;
+    }
+
+    // 修复次数在这里才计入：安全读取已通过、补丁已生成、写入前复算仍指向同一真实目标。
+    // 之前任何一步失败都不会走到这里，也就不会消耗自动修复轮次；纯预览更早在上面就 return 了。
+    if (input.apply) {
+      finding =
+        store.bumpRepairAttempt(finding.id, {
+          by: input.agent || 'auto-fix',
+          reason: '应用自动修复补丁',
+        }) || finding;
+      // base 在补丁生成时就构造好了，这里同步一次，避免返回体/错误体里报的是旧轮次
+      base.finding = finding;
     }
 
     const backup = backupFile(abs, config.dataDir);

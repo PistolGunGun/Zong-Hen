@@ -15,6 +15,13 @@ import { translateEslintMessage } from './eslint-messages.js';
 const VALID_STATUSES = Object.values(FINDING_STATUS);
 
 /**
+ * 对外诊断里的路径占位符（R33-NEW-1）。
+ * 诊断必须能说清「哪个文件的第几行坏了」，但不需要说明「这台机器的哪个目录」；
+ * 统一替换成这个占位符，避免用户目录、项目目录、盘符随 API/日志/界面外泄。
+ */
+const DIAG_PATH_PLACEHOLDER = '<path>';
+
+/**
  * 审查意见标准字段（文档 6.2「每条 Finding 至少包含」）。
  * 导出成常量而不是散落在各处手写，是为了让测试能一次性校验结构完整度，
  * 也避免以后新增字段时漏掉某条写入路径。
@@ -184,15 +191,146 @@ function isPlainRecord(value) {
  *
  * 诊断要能定位故障（错误码 + 可读原因），但不该把用户的绝对路径带进接口响应。
  * 这里只保留错误语义，把绝对路径统一换成占位符，并截断过长内容。
+ *
+ * R33-19（第十九轮定向修复）：原实现用 `[^\s'"]` 取路径主体，遇到空格即停止匹配，
+ * 含空格的目录（`D:\My Projects\...`、`/home/user name/...`、`\\srv\team share\...`）
+ * 只脱敏了首段，后半段（项目名、用户名尾段、共享名）照样外泄。
+ *
+ * 现改为「路径段 + 结束边界」模型，而不是放宽成一个大正则：
+ * - 路径段内部允许空格，但只有「整段 token 之后紧跟分隔符」时才把这段算进路径；
+ *   于是 `D:\My Projects\ZongHen\data.jsonl because access was denied` 会在
+ *   `data.jsonl` 处收尾，后面的 `because access was denied` 原样保留；
+ * - 引号包裹的内容先整体判定（Node 的 fs 错误固定是 `..., open '...'` 形式），
+ *   避免空格带来的边界歧义；
+ * - 替换顺序为 引号 → file:// → UNC → 盘符 → 相对路径 → POSIX，
+ *   保证 UNC 不被当成 POSIX、盘符不被截断、混合斜杠不残留。
+ * - 判定只认结构特征（盘符+分隔符、`\\` 开头、`/` 开头、`./`、`../`、`file://`），
+ *   所以 `C: drive information is unavailable`、`file format is invalid`、
+ *   `The user name contains spaces` 这类普通文本不会被误伤。
  */
+
+/**
+ * R33-P2-3：路径内部可以包含括号、方括号、逗号、分号（都是合法文件名字符）。
+ * token 只排除空白、引号与路径分隔符，边界改由「分隔符结构 + 末段形态 + 结束边界」三层判定，
+ * 不再用字符黑名单截断 —— 否则含括号/逗号的路径只会脱敏前半段，后半段照样进诊断响应。
+ */
+const PATH_TOKEN = String.raw`[^\s\\/'"\r\n]+`;
+/**
+ * 路径段内的空格空隙：空格之后不能是新路径的起点（`\\`、`/`、`X:\`），
+ * 否则 `open D:\a\b.jsonl and D:\c\d.jsonl failed` 会把两条路径连同中间的词吞成一段。
+ */
+const PATH_GAP = String.raw`[ ]+(?!\\\\|[\\/]|[A-Za-z]:[\\/])`;
+/** 中间段：允许内部空格与合法标点，但必须由分隔符收尾，才认为「这段属于路径」 */
+const PATH_SEGMENT = String.raw`${PATH_TOKEN}(?:${PATH_GAP}${PATH_TOKEN})*`;
+/**
+ * 末段·以扩展名收尾：普通描述不会以 `.jsonl` 这类扩展名结尾，
+ * 因此允许含空格与标点（`file (1).jsonl`、`data file.jsonl`）。
+ */
+const PATH_TAIL_EXT = String.raw`(?:${PATH_TOKEN}(?:${PATH_GAP}${PATH_TOKEN})+\.[A-Za-z0-9]{1,12}|${PATH_TOKEN}\.[A-Za-z0-9]{1,12})`;
+/**
+ * R33-P2-3（第三次修复）：末段内部合法标点的三种「明确闭合」形态。
+ * 只有标点成对出现（`report(final)`、`report[backup]`）或用逗号/分号把多个名字连成一个名字
+ * （`report,secret`）时，才判定标点属于路径；标点之后若是空格，说明它是句子标点，
+ * 交给 PATH_TRAIL 原样输出（`report.jsonl, permission denied` → `<path>, permission denied`）。
+ */
+const PATH_ATOM_CHAR = String.raw`[^\s\\/'"\r\n()\[\],;:]`;
+const PATH_TAIL_PAREN = String.raw`(?:${PATH_ATOM_CHAR}*\([^\s\\/'"]*\))`;
+const PATH_TAIL_BRACKET = String.raw`(?:${PATH_ATOM_CHAR}*\[[^\s\\/'"]*\])`;
+const PATH_TAIL_JOIN = String.raw`(?:${PATH_ATOM_CHAR}+(?:[,;:]${PATH_ATOM_CHAR}+)+)`;
+/**
+ * 末段·含空格但无扩展名（Windows / UNC）：只接受首字符不是小写字母的空格段
+ * （`Doe`、`Projects`、`(old)`），这样 `because access was denied` 这类小写描述词不会被并进路径。
+ */
+const PATH_TAIL_SPACED = String.raw`(?:${PATH_TOKEN}(?:${PATH_GAP}[^a-z\s\\/'"\r\n,;:)\]\.][^\s\\/'"\r\n]*)+)`;
+/** 末段·裸名：最后一个字符不能是结束标点，标点留给 PATH_TRAIL 原样输出 */
+const PATH_TAIL_BARE = String.raw`(?:[^\s\\/'"\r\n,;:)\]]*[^\s\\/'"\r\n,;:)\]\.])`;
+/** 路径之后的结束标点：属于句子而不属于路径，替换时原样保留 */
+const PATH_TRAIL = String.raw`[,;:)\].]*`;
+/** 路径结束边界：空白、引号、括号、逗号分号冒号句号或串尾 */
+const PATH_END = String.raw`(?=$|[\s'"()\[\]{},;.:])`;
+/** Windows / UNC / 相对路径的末段：按「扩展名 → 成对标点 → 逗号分号连接 → 空格段 → 裸名」依次尝试 */
+const PATH_TAIL_WIN = String.raw`(?:${PATH_TAIL_EXT}|${PATH_TAIL_PAREN}|${PATH_TAIL_BRACKET}|${PATH_TAIL_JOIN}|${PATH_TAIL_SPACED}|${PATH_TAIL_BARE})`;
+/**
+ * R33-P2-4（第三次修复）：POSIX 末段的连续空格段。
+ * 第 1 个空格段无条件并入（`/report backup`、`/tmp/project backup`、`/My Folder`），
+ * 但其后若紧跟路径分隔符说明下一条路径要开始，就停止并入（`/root and /home/...` 中的 `and`）。
+ * 空格段若命中常见错误描述词（`permission`、`denied`、`failed`、`and`…），判定为自然语言描述并停止并入，
+ * 因此 `/tmp/My Project permission denied` 只脱敏到 `My Project`，`permission denied` 原样保留。
+ * 短段（`/tmp/a b c`）、大写段、含标点段（`final.json`、`(old)`、`[backup]`）照常并入。
+ */
+const PATH_DESC_WORDS = String.raw`not|found|denied|permission|failed|failure|error|missing|invalid|unknown|refused|unavailable|exists|and|or|but|cannot|unable|already|locked|timeout|directory|file|too|many|because|while|when|expected|actual|then|also|after|before|again|retry|aborted`;
+const PATH_TAIL_WORD = String.raw`(?!(?:${PATH_DESC_WORDS})(?=$|[\s,;:)\]'"{}]))`;
+/** POSIX 末段名字：允许体内出现标点，但末字符不得是句子标点（`,;:)]}.`），标点留给 PATH_TRAIL */
+const PATH_NAME_SEG = String.raw`(?:[^\s\\/'"\r\n]*[^\s\\/'"\r\n,;:)\]\.])`;
+const PATH_TAIL_FIRST_SEG = String.raw`(?:${PATH_GAP}${PATH_TAIL_WORD}${PATH_NAME_SEG}(?![ ]*[\\/]))`;
+const PATH_TAIL_MORE_SEG = String.raw`(?:${PATH_GAP}${PATH_TAIL_WORD}${PATH_NAME_SEG}(?![ ]*[\\/]))`;
+const PATH_TAIL_POSIX_SEG = String.raw`${PATH_TAIL_FIRST_SEG}?${PATH_TAIL_MORE_SEG}{0,2}`;
+const PATH_TAIL_POSIX = String.raw`(?:${PATH_TAIL_EXT}|${PATH_TAIL_PAREN}|${PATH_TAIL_BRACKET}|${PATH_TAIL_JOIN}|${PATH_NAME_SEG}${PATH_TAIL_POSIX_SEG})`;
+
+/** 引号包裹的内容（单引号或双引号），用于整体判定与整体替换 */
+const RE_QUOTED = /'([^'\r\n]*)'|"([^"\r\n]*)"/g;
+/** file:// 与 file:/// 形式：前缀和路径主体一起替换，避免留下 `fil<path>` 这种残形 */
+const RE_FILE_URL = new RegExp(
+  String.raw`\bfile:\/{2,3}(?:[A-Za-z]:[\\/](?:${PATH_SEGMENT}[\\/])*${PATH_TAIL_WIN}|(?:${PATH_SEGMENT}\/)*${PATH_TAIL_POSIX})(${PATH_TRAIL})${PATH_END}`,
+  'gi',
+);
+/** UNC：`\\host\share\...`，host 段不含分隔符，其后允许含空格的共享名与子目录 */
+const RE_UNC = new RegExp(
+  String.raw`\\\\${PATH_TOKEN}[\\/](?:${PATH_SEGMENT}[\\/])*${PATH_TAIL_WIN}(${PATH_TRAIL})${PATH_END}`,
+  'g',
+);
+/** Windows 盘符：要求 `X:` 后紧跟分隔符，且前面不是字母数字（排除 `file:` 之类的冒号词） */
+const RE_DRIVE = new RegExp(
+  String.raw`(?<![A-Za-z0-9])[A-Za-z]:[\\/](?:${PATH_SEGMENT}[\\/])*${PATH_TAIL_WIN}(${PATH_TRAIL})${PATH_END}`,
+  'g',
+);
+/** 相对路径：`../` 与 `./` 开头，只有带分隔符时才判定为路径 */
+const RE_RELATIVE = new RegExp(
+  String.raw`(?<![\w\\])\.\.?[\\/](?:${PATH_SEGMENT}[\\/])*${PATH_TAIL_WIN}(${PATH_TRAIL})${PATH_END}`,
+  'g',
+);
+/**
+ * POSIX 绝对路径（R33-P2-4）：
+ * ① 多级 + 末段（末段可含空格）；② 单级 `/root`、`/tmp`；③ 以分隔符结尾的目录 `/root/`。
+ * 前置 `(?<![\w.:\/])` 同时挡住 URL（`//host/path`）与 `application/json` 这类词内斜杠。
+ */
+const RE_POSIX = new RegExp(
+  String.raw`(?<![\w.:\/])(?:\/(?:${PATH_SEGMENT}\/)+${PATH_TAIL_POSIX}|\/${PATH_TAIL_POSIX}|(?:\/${PATH_SEGMENT}\/)+)(${PATH_TRAIL})${PATH_END}`,
+  'g',
+);
+
+/**
+ * 引号里的内容是否整体是文件系统路径。
+ * 只认结构特征，不认关键词，避免把普通文本（含引号的英文句子）整体抹掉。
+ */
+function looksLikeFilesystemPath(value) {
+  const text = String(value ?? '').trim();
+  if (!text) return false;
+  if (/^[A-Za-z]:[\\/]/.test(text)) return true; // C:\ 或 C:/
+  if (/^\\\\[^\\/]/.test(text)) return true; // \\server
+  if (/^file:\/{2,3}/i.test(text)) return true; // file://
+  if (/^\.\.?[\\/]/.test(text)) return true; // ../ 或 ./
+  if (/^\/(?!\/)/.test(text)) return true; // /home 等 POSIX 绝对路径
+  return false;
+}
+
 function sanitizeErrorMessage(message) {
   let text = String(message ?? '')
     .replace(/\s+/g, ' ')
     .trim();
   if (!text) return '';
-  text = text.replace(/[A-Za-z]:[\\/][^\s'"]*/g, '<path>'); // C:\... / C:/...
-  text = text.replace(/\\\\[^\s'"]+/g, '<path>'); // UNC \\server\share
-  text = text.replace(/(?<![\w.:])\/(?:[^\s'"/]+\/)+[^\s'"]*/g, '<path>'); // POSIX 多级绝对路径
+  text = text.replace(RE_QUOTED, (whole, single, double) =>
+    looksLikeFilesystemPath(single ?? double ?? '') ? '<path>' : whole,
+  );
+  // 路径本体换成 <path>，路径之外的结束标点（逗号、分号、右括号、句号）原样还回去
+  const redact = (whole, trail) => `<path>${trail ?? ''}`;
+  text = text.replace(RE_FILE_URL, redact);
+  text = text.replace(RE_UNC, redact);
+  text = text.replace(RE_DRIVE, redact);
+  text = text.replace(RE_RELATIVE, redact);
+  text = text.replace(RE_POSIX, redact);
+  // 兜底：顺序替换后可能残留的「盘符 + 分隔符」片段（例如被引号截断的半段）再收一次，同样不吃尾标点
+  text = text.replace(/(?<![A-Za-z0-9])[A-Za-z]:[\\/](?:[^\s'"()\[\],;]*[^\s'"()\[\],;.])?/g, '<path>');
   return text.length > 200 ? `${text.slice(0, 200)}…` : text;
 }
 
@@ -604,7 +742,12 @@ export class Store {
   readDiagnostics() {
     const state = this.readState || {};
     return {
-      dataDir: this.dataDir,
+      // R33-NEW-1（第十八轮收紧）：诊断要能定位「坏的是哪个文件」，但不能把本机绝对路径
+      // （用户目录、项目目录、盘符）原样透出去 —— 诊断接口会经 API/日志/界面流转。
+      // 目录一律换成固定占位符：不再输出最后一级目录名 —— 数据目录名可能由用户自定义、
+      // 也可能等于项目名/仓库名，属于不必要的信息暴露；具体是哪个文件已由 files 的
+      // basename、错误码、行号与字节偏移表达，定位能力不因此下降。
+      dataDir: DIAG_PATH_PLACEHOLDER,
       findings: state.findings || STORE_READ_STATE.MISSING,
       changes: state.changes || STORE_READ_STATE.MISSING,
       degraded: Boolean(state.degraded),
