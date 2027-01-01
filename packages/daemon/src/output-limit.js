@@ -33,8 +33,19 @@ export const OUTPUT_LIMIT_DEFAULTS = Object.freeze({
 });
 
 function positiveInt(value, fallback) {
-  const n = Number(value);
-  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+  // F2：0.5 这类「大于 0 但取整为 0」的值不能把限额算成 0。
+  // 链路：转换 → 有限性 → > 0 → 向下取整 → 再查 > 0 → 不合法回退默认值。
+  let n;
+  try {
+    // Number(Symbol()) / 带抛错 valueOf 的对象会抛异常，同样按非法值回退
+    n = Number(value);
+  } catch {
+    return fallback;
+  }
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  const floored = Math.floor(n);
+  if (!Number.isFinite(floored) || floored <= 0) return fallback;
+  return floored;
 }
 
 /**
@@ -50,6 +61,66 @@ export function resolveOutputLimits(source) {
   };
 }
 
+/** 未完成字符的尾部暂存上限：UTF-8 最长 4 字节，未完成部分最多 3 字节 */
+export const UTF8_MAX_PENDING = 3;
+
+/** 按首字节推断 UTF-8 字符长度；非法首字节（0xC0/0xC1、0xF5+、孤立尾字节）返回 0 */
+export function utf8CharLength(lead) {
+  if (lead <= 0x7f) return 1;
+  if (lead >= 0xc2 && lead <= 0xdf) return 2;
+  if (lead >= 0xe0 && lead <= 0xef) return 3;
+  if (lead >= 0xf0 && lead <= 0xf4) return 4;
+  return 0;
+}
+
+/**
+ * 判断合法首字节之后紧跟的第二字节是否落在 UTF-8 合法区间内（F3）。
+ * 覆盖四类特殊边界：E0 A0-BF（排除 overlong 80-9F）、ED 80-9F（排除代理区 A0-BF）、
+ * F0 90-BF（排除 overlong 80-8F）、F4 80-8F（排除 > U+10FFFF 的 90-BF）。
+ * 其余合法首字节（C2-DF、E1-EC、EE-EF、F1-F3）的第二字节 80-BF 即合法。
+ */
+export function utf8SecondByteValid(lead, second) {
+  if (second < 0x80 || second > 0xbf) return false;
+  if (lead === 0xe0) return second >= 0xa0;
+  if (lead === 0xed) return second <= 0x9f;
+  if (lead === 0xf0) return second >= 0x90;
+  if (lead === 0xf4) return second <= 0x8f;
+  return true;
+}
+
+/**
+ * 把 buffer 切成「完整前缀」+「仍可能合法的尾部 UTF-8 前缀」。
+ * cut 之前全部按完整单元放行（合法字符，或无法再补全的非法字节按单字节处理）；
+ * cut 之后只会是「首字节合法且第二字节合法/尚未到达」的未完成前缀，长度必然 < 4。
+ * 已能确定不可能合法的前缀（C0/C1、F5-FF、孤立尾字节、第二字节越界、首字节后跟非续字节）
+ * 一律立即放行，既不卡住解析，也不会留下无界或无效暂存。
+ */
+export function splitCompletePrefix(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length === 0) return { cut: 0, pendingLen: 0 };
+  let i = buf.length - 1;
+  let back = 0;
+  // 连续尾字节（10xxxxxx）最多 3 个，加上首字节正好覆盖 4 字节字符
+  while (i >= 0 && back < 3 && (buf[i] & 0xc0) === 0x80) {
+    i -= 1;
+    back += 1;
+  }
+  // 整段都是尾字节：孤立 continuation，逐字节放行
+  if (i < 0) return { cut: buf.length, pendingLen: 0 };
+  const lead = buf[i];
+  const need = utf8CharLength(lead);
+  // C0/C1、F5-FF 等非法首字节：按单字节放行
+  if (need === 0) return { cut: buf.length, pendingLen: 0 };
+  const tailLen = buf.length - i;
+  // 字节已够一个完整字符（或 ASCII 后跟孤立尾字节）：直接放行
+  if (tailLen >= need) return { cut: buf.length, pendingLen: 0 };
+  // 尚未补齐：第二字节已到达时必须先满足首字节约束，越界即确定非法，立即放行
+  if (tailLen >= 2 && !utf8SecondByteValid(lead, buf[i + 1])) {
+    return { cut: buf.length, pendingLen: 0 };
+  }
+  // 仍可能合法的不完整前缀才允许暂存
+  return { cut: i, pendingLen: tailLen };
+}
+
 /**
  * 从 buffer 头部取 maxBytes 字节，且不切断 UTF-8 多字节字符。
  * 尾部如果正好落在一个字符中间，就回退到该字符的起始字节之前，
@@ -63,21 +134,21 @@ export function truncateAtCharBoundary(buf, maxBytes) {
   const end = maxBytes;
   let i = end - 1;
   let back = 0;
-  // 连续尾字节（10xxxxxx）最多 3 个，加首字节正好覆盖 4 字节字符
   while (i >= 0 && back < 3 && (buf[i] & 0xc0) === 0x80) {
     i -= 1;
     back += 1;
   }
   if (i < 0) return Buffer.alloc(0);
 
-  const lead = buf[i];
-  let need = 1;
-  if ((lead & 0x80) === 0x00) need = 1;
-  else if ((lead & 0xe0) === 0xc0) need = 2;
-  else if ((lead & 0xf0) === 0xe0) need = 3;
-  else if ((lead & 0xf8) === 0xf0) need = 4;
+  const need = utf8CharLength(buf[i]);
   // 非法首字节按单字节处理，避免把整段输出丢光
-  if (i + need > end) return buf.subarray(0, i);
+  if (need === 0) return buf.subarray(0, end);
+  if (i + need > end) {
+    // 尾部字符不完整：第二字节若已确定越界（E0 80 等），它是非法单字节，可保留到 end；
+    // 只有仍可能合法的不完整前缀才必须整体回退到 i 之前。
+    if (end - i >= 2 && !utf8SecondByteValid(buf[i], buf[i + 1])) return buf.subarray(0, end);
+    return buf.subarray(0, i);
+  }
   return buf.subarray(0, end);
 }
 
@@ -91,46 +162,99 @@ export function createOutputBudget(options = {}) {
   const streamLimit = { stdout: limits.stdoutBytes, stderr: limits.stderrBytes };
   const chunks = { stdout: [], stderr: [] };
   const kept = { stdout: 0, stderr: 0 };
+  const raw = { stdout: 0, stderr: 0 };
+  // 已占用的预算字节：pending 从收到那一刻起就计费（不依赖 kept/totalKept）。
+  // 补齐转完整缓存时只搬迁、不重复计费；stop() 丢弃 pending 也不退还占用。
+  const occupied = { stdout: 0, stderr: 0 };
+  // F1：每条流独立的 UTF-8 增量解析状态。Node 的 data 事件不保证字符完整落在同一个
+  // Buffer 里，尾部残留字节必须先暂存、等后续字节补齐再一次性计费，否则会把一个字切两半。
+  const pendings = { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
   let totalKept = 0;
+  let totalRaw = 0;
+  let totalOccupied = 0;
   let stopped = false;
   let exceeded = false;
   let exceededStream = null;
 
   /**
-   * 写入一个 chunk。返回 false 表示「这条流已经放不下了」，调用方无需再关心，
-   * 后续 chunk 会在这里被直接丢弃。
+   * 写入一个 chunk：先按流拼合暂存 → 切出完整字符前缀 → 用完整字符的实际字节数
+   * 去对预算 → 放得下才保存 → 放不下立即置超限并停止缓存。
+   * 返回 false 表示这条流已经放不下了，调用方无需再关心。
    */
   function push(stream, chunk) {
     const key = stream === 'stderr' ? 'stderr' : 'stdout';
-    if (stopped || exceeded) return false;
+    if (stopped) return false;
     if (chunk === null || chunk === undefined) return true;
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
     if (buf.length === 0) return true;
 
-    const streamLeft = Math.max(streamLimit[key] - kept[key], 0);
-    const totalLeft = Math.max(limits.totalBytes - totalKept, 0);
-    const allowed = Math.min(buf.length, streamLeft, totalLeft);
+    // 原始流入字节照常记账（超限后也计，用来区分「来了多少」与「留了多少」）
+    raw[key] += buf.length;
+    totalRaw += buf.length;
+    if (exceeded) return false;
 
-    if (allowed > 0) {
-      const part = allowed === buf.length ? buf : truncateAtCharBoundary(buf, allowed);
+    const head = pendings[key];
+    const work = head.length > 0 ? Buffer.concat([head, buf]) : buf;
+
+    const { cut } = splitCompletePrefix(work);
+    const restBytes = work.length - cut;
+
+    // 预算只看已占用字节（kept + pending + 已丢弃但已计费的 pending），不只看 kept。
+    // head 在上一次到达时已经计费，本次只需为新到达的 buf 字节计费。
+    const streamLeft = Math.max(streamLimit[key] - occupied[key], 0);
+    const totalLeft = Math.max(limits.totalBytes - totalOccupied, 0);
+    const allowance = Math.min(streamLeft, totalLeft);
+
+    if (buf.length > allowance) {
+      // 新字节放不下：只接纳 allowance 字节（pending 首字节同样计入），剩余丢弃并立即超限。
+      // 保留部分仍按完整字符边界截断，不存半个字符；暂存整体清空，不再缓存。
+      const accepted = head.length + allowance;
+      occupied[key] += allowance;
+      totalOccupied += allowance;
+      const part =
+        accepted > 0 ? truncateAtCharBoundary(work.subarray(0, cut), accepted) : Buffer.alloc(0);
       if (part.length > 0) {
         chunks[key].push(part);
         kept[key] += part.length;
         totalKept += part.length;
       }
-    }
-
-    // 有字节被丢掉就算超限：不区分「刚好填满」和「填满后还继续来」
-    if (allowed < buf.length) {
+      pendings.stdout = Buffer.alloc(0);
+      pendings.stderr = Buffer.alloc(0);
       exceeded = true;
       exceededStream = key;
+      return false;
     }
-    return !exceeded;
+
+    // 新字节全部在预算内：收到即计费（包含即将暂存的尾字节）。
+    occupied[key] += buf.length;
+    totalOccupied += buf.length;
+
+    if (cut > 0) {
+      // pending 转完整缓存：字节已经计费，这里只搬迁，不再增加占用。
+      const part = work.subarray(0, cut);
+      chunks[key].push(part);
+      kept[key] += part.length;
+      totalKept += part.length;
+    }
+
+    if (restBytes > 0) {
+      // 有限暂存：UTF-8 未完成部分最多 3 字节；超出说明是非法序列，只留上限内的部分，
+      // 不做无界累加，也不悄悄扩大预算。
+      const keep = Math.min(restBytes, UTF8_MAX_PENDING);
+      pendings[key] = Buffer.from(work.subarray(cut, cut + keep));
+    } else {
+      pendings[key] = Buffer.alloc(0);
+    }
+    return true;
   }
 
   /** 结束写入（进程已关闭 / 已超时 / 已失败）：此后到达的 chunk 一律不再缓存 */
   function stop() {
     stopped = true;
+    // 残留字节无法独立成字，结束即丢弃，绝不让它进缓存（也就不会出现 U+FFFD）。
+    // 但已发生的预算占用（occupied）不退还，超限状态也不因此撤销。
+    pendings.stdout = Buffer.alloc(0);
+    pendings.stderr = Buffer.alloc(0);
   }
 
   /** 取当前缓存快照；任何时刻调用结果一致，与 close/error/timeout 的先后无关 */
@@ -139,10 +263,13 @@ export function createOutputBudget(options = {}) {
       stdout: Buffer.concat(chunks.stdout).toString('utf8'),
       stderr: Buffer.concat(chunks.stderr).toString('utf8'),
       bytes: { stdout: kept.stdout, stderr: kept.stderr, total: totalKept },
+      occupied: { stdout: occupied.stdout, stderr: occupied.stderr, total: totalOccupied },
+      raw: { stdout: raw.stdout, stderr: raw.stderr, total: totalRaw },
       limits: { ...limits },
       limitExceeded: exceeded,
       limitExceededStream: exceededStream,
       limitCode: exceeded ? OUTPUT_LIMIT_CODE : null,
+      pending: { stdout: pendings.stdout.length, stderr: pendings.stderr.length },
     };
   }
 

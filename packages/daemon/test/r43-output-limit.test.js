@@ -27,9 +27,13 @@ import { VERIFY_STATUS, statusOf } from '../src/verifications.js';
 import {
   OUTPUT_LIMIT_CODE,
   OUTPUT_LIMIT_DEFAULTS,
+  UTF8_MAX_PENDING,
   createOutputBudget,
   resolveOutputLimits,
+  splitCompletePrefix,
   truncateAtCharBoundary,
+  utf8CharLength,
+  utf8SecondByteValid,
 } from '../src/output-limit.js';
 
 const NODE = process.execPath;
@@ -398,4 +402,1198 @@ test('R43-A-18 createOutputBudget：超限即停写，stop 后不再接收，截
   assert.equal(truncateAtCharBoundary(buf, 3).length, 3);
   assert.equal(truncateAtCharBoundary(buf, 2).length, 0, '连一个完整字符都放不下就返回空');
   assert.equal(truncateAtCharBoundary(buf, 0).length, 0);
+});
+
+/* ------------------------------------------------------------------ */
+/* F1：UTF-8 跨 Buffer 边界（T01 - T12）                                */
+/* ------------------------------------------------------------------ */
+
+test('T01 3 字节字符被拆成两个 Buffer：拼合后完整，不产生替换字符', () => {
+  const b = createOutputBudget({ stdoutBytes: 64, stderrBytes: 64, totalBytes: 128 });
+  const raw = Buffer.from('中AB', 'utf8'); // E4 B8 AD 41 42
+  assert.equal(b.push('stdout', raw.subarray(0, 2)), true);
+  // 不完整字符不得进入缓存，也不得计入已保存字节
+  assert.equal(b.snapshot().bytes.stdout, 0);
+  assert.equal(b.snapshot().pending.stdout, 2);
+  assert.equal(b.push('stdout', raw.subarray(2)), true);
+  assert.equal(b.snapshot().stdout, '中AB');
+  assert.equal(b.snapshot().bytes.stdout, 5);
+  assert.ok(!b.snapshot().stdout.includes('\uFFFD'));
+});
+
+test('T02 2 字节字符跨 Buffer：é 的 C3 / A9 分两次到达', () => {
+  const b = createOutputBudget({ stdoutBytes: 32, stderrBytes: 32, totalBytes: 64 });
+  b.push('stdout', Buffer.from([0xc3]));
+  assert.equal(b.snapshot().pending.stdout, 1);
+  b.push('stdout', Buffer.from([0xa9]));
+  assert.equal(b.snapshot().stdout, 'é');
+  assert.equal(b.snapshot().bytes.stdout, 2);
+  assert.equal(b.snapshot().pending.stdout, 0);
+});
+
+test('T03 4 字节字符跨三个 Buffer：😀 分 1 + 2 + 1 字节到达', () => {
+  const b = createOutputBudget({ stdoutBytes: 32, stderrBytes: 32, totalBytes: 64 });
+  b.push('stdout', Buffer.from([0xf0]));
+  b.push('stdout', Buffer.from([0x9f, 0x98]));
+  assert.equal(b.snapshot().bytes.stdout, 0, '前半字符不得进缓存');
+  b.push('stdout', Buffer.from([0x80]));
+  assert.equal(b.snapshot().stdout, '😀');
+  assert.equal(b.snapshot().bytes.stdout, 4);
+});
+
+test('T04 逐字节推送多字节文本：全部字符完整还原', () => {
+  const text = '中文测试';
+  const bytes = Buffer.from(text, 'utf8');
+  const b = createOutputBudget({ stdoutBytes: 1024, stderrBytes: 1024, totalBytes: 2048 });
+  for (let i = 0; i < bytes.length; i += 1) {
+    b.push('stdout', bytes.subarray(i, i + 1));
+  }
+  assert.equal(b.snapshot().stdout, text);
+  assert.equal(b.snapshot().bytes.stdout, bytes.length);
+  assert.ok(!b.snapshot().stdout.includes('\uFFFD'));
+});
+
+test('T05 字符补齐后再接大量数据：内容与字节数都不丢不重', () => {
+  const b = createOutputBudget({ stdoutBytes: 4096, stderrBytes: 1024, totalBytes: 8192 });
+  b.push('stdout', Buffer.from([0xe4, 0xb8]));
+  b.push('stdout', Buffer.from([0xad]));
+  b.push('stdout', Buffer.from('x'.repeat(1000)));
+  assert.equal(b.snapshot().stdout, `中${'x'.repeat(1000)}`);
+  assert.equal(b.snapshot().bytes.stdout, 1003);
+});
+
+test('T06 预算恰好容纳一个 3 字节字符：不超限且完整保存', () => {
+  const b = createOutputBudget({ stdoutBytes: 3, stderrBytes: 3, totalBytes: 6 });
+  assert.equal(b.push('stdout', Buffer.from('中')), true);
+  assert.equal(b.snapshot().limitExceeded, false);
+  assert.equal(b.snapshot().stdout, '中');
+  assert.equal(b.snapshot().bytes.stdout, 3);
+});
+
+test('T07 预算只有 2 字节而字符需 3 字节：整体拒绝并触发超限', () => {
+  const b = createOutputBudget({ stdoutBytes: 2, stderrBytes: 2, totalBytes: 4 });
+  assert.equal(b.push('stdout', Buffer.from('中')), false);
+  const snap = b.snapshot();
+  assert.equal(snap.limitExceeded, true);
+  assert.equal(snap.limitCode, OUTPUT_LIMIT_CODE);
+  assert.equal(snap.stdout, '', '不得保留半个字符');
+  assert.equal(snap.bytes.stdout, 0);
+});
+
+test('T08 stdout / stderr 暂存互不干扰', () => {
+  const b = createOutputBudget({ stdoutBytes: 64, stderrBytes: 64, totalBytes: 128 });
+  b.push('stdout', Buffer.from([0xe4, 0xb8]));
+  b.push('stderr', Buffer.from([0xe2, 0x82]));
+  assert.equal(b.snapshot().pending.stdout, 2);
+  assert.equal(b.snapshot().pending.stderr, 2);
+  b.push('stdout', Buffer.from([0xad]));
+  b.push('stderr', Buffer.from([0xac]));
+  assert.equal(b.snapshot().stdout, '中');
+  assert.equal(b.snapshot().stderr, '€');
+  assert.equal(b.snapshot().bytes.total, 6);
+});
+
+test('T09 两流字符串拼合后仍受合计限额约束', () => {
+  const b = createOutputBudget({ stdoutBytes: 1024, stderrBytes: 1024, totalBytes: 6 });
+  b.push('stdout', Buffer.from('中'));
+  assert.equal(b.exceeded, false);
+  b.push('stderr', Buffer.from('中'));
+  assert.equal(b.exceeded, false);
+  b.push('stdout', Buffer.from('A'));
+  assert.equal(b.exceeded, true);
+  assert.ok(b.snapshot().bytes.total <= 6);
+});
+
+test('T10 超限后继续推送：缓存字节数不再增长，原始字节照常记账', () => {
+  const b = createOutputBudget({ stdoutBytes: 1, stderrBytes: 1, totalBytes: 2 });
+  b.push('stdout', Buffer.from('AB'));
+  assert.equal(b.exceeded, true);
+  const before = b.snapshot().bytes;
+  b.push('stdout', Buffer.from('CDEFG'));
+  b.push('stderr', Buffer.from('HIJK'));
+  const after = b.snapshot().bytes;
+  assert.deepEqual(after, before);
+  assert.ok(b.snapshot().raw.total > 2, '原始流入量要继续反映真实到达的字节');
+});
+
+test('T11 stop 后推送不增长，残留暂存被清零', () => {
+  const b = createOutputBudget({ stdoutBytes: 64, stderrBytes: 64, totalBytes: 128 });
+  b.push('stdout', Buffer.from([0xe4, 0xb8]));
+  assert.equal(b.snapshot().pending.stdout, 2);
+  b.stop();
+  assert.equal(b.snapshot().pending.stdout, 0, '结束后残留字节丢弃，不进缓存');
+  b.push('stdout', Buffer.from('A'));
+  assert.equal(b.snapshot().stdout, '');
+  assert.equal(b.snapshot().bytes.stdout, 0);
+});
+
+test('T12 非法 UTF-8：不卡住、不无界暂存、不误计费', () => {
+  const b = createOutputBudget({ stdoutBytes: 1024, stderrBytes: 1024, totalBytes: 2048 });
+  // 孤立尾字节：整段按字节放行
+  b.push('stdout', Buffer.from([0x80, 0x80, 0x80]));
+  assert.equal(b.snapshot().pending.stdout, 0);
+  assert.equal(b.snapshot().bytes.stdout, 3);
+  // 非法首字节 0xC0 / 0xFF
+  b.push('stdout', Buffer.from([0xc0, 0x41]));
+  b.push('stdout', Buffer.from([0xff, 0x41]));
+  assert.equal(b.snapshot().pending.stdout, 0);
+  assert.equal(b.exceeded, false);
+  // 混合推送过程中暂存长度始终不超上限
+  let maxPending = 0;
+  for (const byte of [0xf0, 0x9f, 0x98, 0x80, 0xff, 0x80, 0xe4, 0xb8, 0xad]) {
+    b.push('stdout', Buffer.from([byte]));
+    maxPending = Math.max(maxPending, b.snapshot().pending.stdout);
+  }
+  assert.ok(maxPending <= UTF8_MAX_PENDING, `暂存 ${maxPending} 超过上限`);
+  assert.ok(b.snapshot().bytes.stdout <= 1024);
+  // 4 字节 emoji 逐字节送达后仍要正确还原
+  assert.ok(b.snapshot().stdout.includes('😀'));
+});
+
+/* ------------------------------------------------------------------ */
+/* F2：限额归一化（T13 - T16）                                          */
+/* ------------------------------------------------------------------ */
+
+test('T13 0.5 字节限额回退默认值，不得取整成 0', () => {
+  const r = resolveOutputLimits({ stdoutBytes: 0.5 });
+  assert.equal(r.stdoutBytes, OUTPUT_LIMIT_DEFAULTS.stdoutBytes);
+  assert.notEqual(r.stdoutBytes, 0);
+  assert.ok(Number.isInteger(r.stdoutBytes) && r.stdoutBytes > 0);
+});
+
+test('T14 0.1 / 0.9 同样回退默认值', () => {
+  for (const value of [0.1, 0.9]) {
+    const r = resolveOutputLimits({ stdoutBytes: value, stderrBytes: value, totalBytes: value });
+    assert.equal(r.stdoutBytes, OUTPUT_LIMIT_DEFAULTS.stdoutBytes);
+    assert.equal(r.stderrBytes, OUTPUT_LIMIT_DEFAULTS.stderrBytes);
+    assert.equal(r.totalBytes, OUTPUT_LIMIT_DEFAULTS.totalBytes);
+  }
+});
+
+test('T15 合法正整数正常生效（含小数向下取整与数字字符串）', () => {
+  assert.equal(resolveOutputLimits({ stdoutBytes: 1 }).stdoutBytes, 1);
+  assert.equal(resolveOutputLimits({ stdoutBytes: 1.9 }).stdoutBytes, 1);
+  assert.equal(resolveOutputLimits({ stdoutBytes: 2 }).stdoutBytes, 2);
+  assert.equal(resolveOutputLimits({ stdoutBytes: '1024' }).stdoutBytes, 1024);
+  const r = resolveOutputLimits({ stdoutBytes: 1, stderrBytes: 2, totalBytes: 3 });
+  assert.deepEqual(r, { stdoutBytes: 1, stderrBytes: 2, totalBytes: 3 });
+});
+
+test('T16 非法限额一律回退默认值，绝不返回 NaN / Infinity / 负数 / 0 / 小数', () => {
+  const bad = [undefined, null, 0, -1, Number.NaN, Infinity, -Infinity, 'abc', '', false, {}, []];
+  for (const value of bad) {
+    const r = resolveOutputLimits({ stdoutBytes: value, stderrBytes: value, totalBytes: value });
+    for (const key of ['stdoutBytes', 'stderrBytes', 'totalBytes']) {
+      assert.ok(Number.isInteger(r[key]), `${key} 必须是整数，实际 ${String(r[key])}`);
+      assert.ok(r[key] > 0, `${key} 必须为正，实际 ${String(r[key])}`);
+    }
+    assert.equal(r.stdoutBytes, OUTPUT_LIMIT_DEFAULTS.stdoutBytes);
+    assert.equal(r.stderrBytes, OUTPUT_LIMIT_DEFAULTS.stderrBytes);
+    assert.equal(r.totalBytes, OUTPUT_LIMIT_DEFAULTS.totalBytes);
+  }
+});
+
+test('T16b utf8CharLength / splitCompletePrefix 的边界判定', () => {
+  assert.equal(utf8CharLength(0x41), 1);
+  assert.equal(utf8CharLength(0xc3), 2);
+  assert.equal(utf8CharLength(0xe4), 3);
+  assert.equal(utf8CharLength(0xf0), 4);
+  assert.equal(utf8CharLength(0xc0), 0);
+  assert.equal(utf8CharLength(0xf5), 0);
+  assert.equal(utf8CharLength(0x80), 0);
+  assert.deepEqual(splitCompletePrefix(Buffer.from([0xe4, 0xb8, 0xad])), { cut: 3, pendingLen: 0 });
+  assert.deepEqual(splitCompletePrefix(Buffer.from([0xe4, 0xb8])), { cut: 0, pendingLen: 2 });
+  assert.deepEqual(splitCompletePrefix(Buffer.from([0x41, 0xf0, 0x9f])), { cut: 1, pendingLen: 2 });
+});
+
+/* ------------------------------------------------------------------ */
+/* 集成：调用方处理（T17 - T19）                                        */
+/* ------------------------------------------------------------------ */
+
+test('T17 verifyIn：子进程把汉字拆两次写出，结果仍完整且无替换字符', async () => {
+  const script =
+    'const a=Buffer.from([0xe4,0xb8]);const b=Buffer.from([0xad,0x41]);' +
+    'process.stdout.write(a);setTimeout(()=>{process.stdout.write(b);process.exit(0);},30);';
+  const { first } = await runVerify({
+    commands: [{ name: 'split', command: NODE, args: ['-e', script] }],
+    timeoutMs: 20000,
+  });
+  assert.equal(first.limitExceeded, false);
+  assert.equal(first.ok, true);
+  assert.equal(first.outputBytes.stdout, 4);
+  assert.equal(first.output, '中A');
+  assert.ok(!first.output.includes('\uFFFD'));
+});
+
+test('T18 runStatic：跨 Buffer 的中文大输出超限，调用方明确失败', async () => {
+  const dir = mkTmp('static-utf8');
+  try {
+    const script = writeScript(
+      dir,
+      'fake-eslint-cn.js',
+      "process.stdout.write(Buffer.from('\\u4e2d'.repeat(2000)));",
+    );
+    const res = await runStaticWith(dir, {
+      commands: [{ name: 'cn', command: NODE, args: [script], parser: 'eslint-json' }],
+      outputLimits: { stdoutBytes: 1000, stderrBytes: 256, totalBytes: 1200 },
+    });
+    assert.equal(res.findings.length, 0);
+    assert.equal(res.status, ENGINE_STATUS.FAILED);
+    assert.equal(res.error.code, 'STATIC_OUTPUT_LIMIT_EXCEEDED');
+    assert.match(String(res.error.message), new RegExp(OUTPUT_LIMIT_CODE));
+  } finally {
+    rmTmp(dir);
+  }
+});
+
+test('T19 非零退出码叠加输出超限：既不通过也不被当成普通非零失败', async () => {
+  const { result, first } = await runVerify({
+    commands: [nodeCmd("process.stdout.write('x'.repeat(5000));process.exit(3);")],
+    timeoutMs: 20000,
+    outputLimits: { stdoutBytes: 256, stderrBytes: 256, totalBytes: 512 },
+  });
+  assert.equal(first.exitCode, 3);
+  assert.equal(first.ok, false);
+  assert.equal(first.limitExceeded, true);
+  assert.equal(first.outputLimit, OUTPUT_LIMIT_CODE);
+  assert.equal(statusOf(result), VERIFY_STATUS.FAILED);
+});
+
+/* ------------------------------------------------------------------ */
+/* pending 预算占用（T20 - T28）                                        */
+/* ------------------------------------------------------------------ */
+
+test('T20 ASCII 恰好耗尽预算后再收到一个 UTF-8 首字节：立即超限且不缓存', () => {
+  const b = createOutputBudget({ stdoutBytes: 4, stderrBytes: 16, totalBytes: 16 });
+  assert.equal(b.push('stdout', Buffer.from('ABCD')), true);
+  let snap = b.snapshot();
+  assert.equal(snap.limitExceeded, false);
+  assert.equal(snap.bytes.stdout, 4);
+  assert.equal(snap.occupied.stdout, 4);
+  assert.equal(snap.pending.stdout, 0);
+
+  assert.equal(b.push('stdout', Buffer.from([0xe4])), false);
+  snap = b.snapshot();
+  assert.equal(snap.limitExceeded, true);
+  assert.equal(snap.limitExceededStream, 'stdout');
+  assert.equal(snap.limitCode, OUTPUT_LIMIT_CODE);
+  assert.equal(snap.stdout, 'ABCD');
+  assert.equal(snap.bytes.stdout, 4);
+  assert.equal(snap.occupied.stdout, 4);
+  assert.equal(snap.pending.stdout, 0);
+});
+
+test('T21 pending 第一个字节使单流预算超限：stdout / stderr 各自立即置超限', () => {
+  const b = createOutputBudget({ stdoutBytes: 2, stderrBytes: 16, totalBytes: 32 });
+  assert.equal(b.push('stdout', Buffer.from('AB')), true);
+  assert.equal(b.push('stdout', Buffer.from([0xc3])), false);
+  let snap = b.snapshot();
+  assert.equal(snap.limitExceeded, true);
+  assert.equal(snap.limitExceededStream, 'stdout');
+  assert.equal(snap.stdout, 'AB');
+  assert.equal(snap.bytes.stdout, 2);
+  assert.equal(snap.occupied.stdout, 2);
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.occupied.total, 2, '合计预算远未用尽，超限来自 stdout 单流');
+
+  const b2 = createOutputBudget({ stdoutBytes: 16, stderrBytes: 2, totalBytes: 32 });
+  assert.equal(b2.push('stderr', Buffer.from('AB')), true);
+  assert.equal(b2.push('stderr', Buffer.from([0xe4])), false);
+  snap = b2.snapshot();
+  assert.equal(snap.limitExceeded, true);
+  assert.equal(snap.limitExceededStream, 'stderr');
+  assert.equal(snap.stderr, 'AB');
+  assert.equal(snap.occupied.stderr, 2);
+});
+
+test('T22 pending 第一个字节使 total 预算超限：立即置超限并指向对应流', () => {
+  const b = createOutputBudget({ stdoutBytes: 16, stderrBytes: 16, totalBytes: 2 });
+  assert.equal(b.push('stdout', Buffer.from('AB')), true);
+  assert.equal(b.push('stderr', Buffer.from([0xe4])), false);
+  let snap = b.snapshot();
+  assert.equal(snap.limitExceeded, true);
+  assert.equal(snap.limitExceededStream, 'stderr');
+  assert.equal(snap.stderr, '');
+  assert.equal(snap.bytes.total, 2);
+  assert.equal(snap.occupied.total, 2);
+  assert.equal(snap.pending.stderr, 0);
+
+  const b2 = createOutputBudget({ stdoutBytes: 16, stderrBytes: 16, totalBytes: 2 });
+  assert.equal(b2.push('stdout', Buffer.from('AB')), true);
+  assert.equal(b2.push('stdout', Buffer.from([0xf0])), false);
+  snap = b2.snapshot();
+  assert.equal(snap.limitExceeded, true);
+  assert.equal(snap.limitExceededStream, 'stdout');
+  assert.equal(snap.bytes.total, 2);
+  assert.equal(snap.occupied.total, 2);
+});
+
+test('T23 pending 多次分片输入逐步达到限额：占用随分片递增，到顶后再来即超限', () => {
+  const b = createOutputBudget({ stdoutBytes: 4, stderrBytes: 16, totalBytes: 16 });
+  const bytes = [0xf0, 0x9f, 0x98, 0x80];
+  for (let i = 0; i < 3; i += 1) {
+    assert.equal(b.push('stdout', Buffer.from([bytes[i]])), true);
+    const snap = b.snapshot();
+    assert.equal(snap.occupied.stdout, i + 1, `第 ${i + 1} 个分片应立即占用预算`);
+    assert.equal(snap.occupied.total, i + 1);
+    assert.equal(snap.pending.stdout, i + 1);
+    assert.equal(snap.bytes.stdout, 0, '未补齐前不得进缓存');
+    assert.equal(snap.limitExceeded, false);
+  }
+  assert.equal(b.push('stdout', Buffer.from([bytes[3]])), true);
+  let snap = b.snapshot();
+  assert.equal(snap.stdout, '😀');
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.bytes.stdout, 4);
+  assert.equal(snap.occupied.stdout, 4);
+  assert.equal(snap.limitExceeded, false);
+
+  assert.equal(b.push('stdout', Buffer.from('A')), false);
+  snap = b.snapshot();
+  assert.equal(snap.limitExceeded, true);
+  assert.equal(snap.limitExceededStream, 'stdout');
+  assert.equal(snap.occupied.stdout, 4);
+
+  // 分片到顶但字符未补齐：不能借 pending 绕过单流限额
+  const b2 = createOutputBudget({ stdoutBytes: 3, stderrBytes: 16, totalBytes: 16 });
+  assert.equal(b2.push('stdout', Buffer.from([0xf0, 0x9f])), true);
+  assert.equal(b2.push('stdout', Buffer.from([0x98])), true);
+  snap = b2.snapshot();
+  assert.equal(snap.occupied.stdout, 3);
+  assert.equal(snap.pending.stdout, 3);
+  assert.equal(snap.limitExceeded, false);
+  assert.equal(b2.push('stdout', Buffer.from([0x80])), false);
+  snap = b2.snapshot();
+  assert.equal(snap.limitExceeded, true);
+  assert.equal(snap.limitExceededStream, 'stdout');
+  assert.equal(snap.stdout, '', '4 字节字符放不进 3 字节预算，不得存半个字符');
+  assert.equal(snap.bytes.stdout, 0);
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.occupied.stdout, 3);
+});
+
+test('T24 pending 后续补齐时不能重复计费：占用只增加新到达字节', () => {
+  const b = createOutputBudget({ stdoutBytes: 3, stderrBytes: 16, totalBytes: 16 });
+  assert.equal(b.push('stdout', Buffer.from([0xe4, 0xb8])), true);
+  let snap = b.snapshot();
+  assert.equal(snap.occupied.stdout, 2);
+  assert.equal(snap.pending.stdout, 2);
+  assert.equal(snap.bytes.stdout, 0);
+
+  assert.equal(b.push('stdout', Buffer.from([0xad])), true);
+  snap = b.snapshot();
+  assert.equal(snap.stdout, '中');
+  assert.equal(snap.bytes.stdout, 3);
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.occupied.stdout, 3, '补齐只搬迁不计费：占用应为 3 而不是 5');
+  assert.equal(snap.occupied.total, 3);
+  assert.equal(snap.limitExceeded, false);
+
+  // 预算确实只剩 0：再来一个字节必须超限，证明没有隐藏余额
+  assert.equal(b.push('stdout', Buffer.from('A')), false);
+  assert.equal(b.snapshot().limitExceeded, true);
+
+  // 4 字节字符分两批补齐同样只计费一次
+  const b2 = createOutputBudget({ stdoutBytes: 4, stderrBytes: 16, totalBytes: 16 });
+  assert.equal(b2.push('stdout', Buffer.from([0xf0, 0x9f])), true);
+  assert.equal(b2.push('stdout', Buffer.from([0x98, 0x80])), true);
+  snap = b2.snapshot();
+  assert.equal(snap.stdout, '😀');
+  assert.equal(snap.bytes.stdout, 4);
+  assert.equal(snap.occupied.stdout, 4);
+  assert.equal(snap.limitExceeded, false);
+});
+
+test('T25 stop() 丢弃 pending 后超限状态不能被撤销，已占用预算也不退还', () => {
+  // 未超限时 stop：pending 清空但占用保留
+  const b = createOutputBudget({ stdoutBytes: 16, stderrBytes: 16, totalBytes: 32 });
+  assert.equal(b.push('stdout', Buffer.from([0xe4, 0xb8])), true);
+  assert.equal(b.snapshot().occupied.stdout, 2);
+  b.stop();
+  let snap = b.snapshot();
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.stdout, '');
+  assert.equal(snap.bytes.stdout, 0);
+  assert.equal(snap.occupied.stdout, 2, 'stop 丢弃 pending 不得退还已占用预算');
+  assert.equal(snap.occupied.total, 2);
+  assert.equal(snap.limitExceeded, false);
+
+  // pending 首字节触发超限后 stop：超限状态与占用都不能被撤销
+  const b2 = createOutputBudget({ stdoutBytes: 2, stderrBytes: 16, totalBytes: 32 });
+  assert.equal(b2.push('stdout', Buffer.from('AB')), true);
+  assert.equal(b2.push('stdout', Buffer.from([0xe4])), false);
+  assert.equal(b2.exceeded, true);
+  b2.stop();
+  snap = b2.snapshot();
+  assert.equal(snap.limitExceeded, true, 'stop 不得撤销超限状态');
+  assert.equal(snap.limitExceededStream, 'stdout');
+  assert.equal(snap.limitCode, OUTPUT_LIMIT_CODE);
+  assert.equal(snap.occupied.stdout, 2);
+  assert.equal(snap.occupied.total, 2);
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.bytes.stdout, 2);
+  assert.equal(b2.push('stdout', Buffer.from('C')), false);
+  assert.equal(b2.snapshot().limitExceeded, true);
+  assert.equal(b2.snapshot().bytes.stdout, 2);
+
+  // 补齐阶段超限后 stop：同样不撤销
+  const b3 = createOutputBudget({ stdoutBytes: 3, stderrBytes: 16, totalBytes: 32 });
+  assert.equal(b3.push('stdout', Buffer.from([0xe4, 0xb8])), true);
+  assert.equal(b3.push('stdout', Buffer.from([0xad, 0x41])), false);
+  snap = b3.snapshot();
+  assert.equal(snap.limitExceeded, true);
+  assert.equal(snap.limitExceededStream, 'stdout');
+  assert.equal(snap.occupied.stdout, 3);
+  assert.equal(snap.stdout, '中');
+  b3.stop();
+  snap = b3.snapshot();
+  assert.equal(snap.limitExceeded, true);
+  assert.equal(snap.occupied.stdout, 3);
+  assert.equal(snap.bytes.stdout, 3);
+});
+
+test('T26 stdout 与 stderr 的 pending 预算独立：各自占用单流与合计额度', () => {
+  const b = createOutputBudget({ stdoutBytes: 3, stderrBytes: 3, totalBytes: 6 });
+  assert.equal(b.push('stdout', Buffer.from([0xe4, 0xb8])), true);
+  assert.equal(b.push('stderr', Buffer.from([0xf0, 0x9f])), true);
+  let snap = b.snapshot();
+  assert.equal(snap.pending.stdout, 2);
+  assert.equal(snap.pending.stderr, 2);
+  assert.equal(snap.occupied.stdout, 2);
+  assert.equal(snap.occupied.stderr, 2);
+  assert.equal(snap.occupied.total, 4);
+  assert.equal(snap.limitExceeded, false);
+
+  // stdout 补齐后占用 3，stderr 的 pending 仍是 2 字节、互不串账
+  assert.equal(b.push('stdout', Buffer.from([0xad])), true);
+  snap = b.snapshot();
+  assert.equal(snap.stdout, '中');
+  assert.equal(snap.bytes.stdout, 3);
+  assert.equal(snap.occupied.stdout, 3);
+  assert.equal(snap.occupied.stderr, 2);
+  assert.equal(snap.pending.stderr, 2);
+  assert.equal(snap.occupied.total, 5);
+
+  // stderr 再补一个分片占满自己的单流额度，仍未超限
+  assert.equal(b.push('stderr', Buffer.from([0x98])), true);
+  snap = b.snapshot();
+  assert.equal(snap.occupied.stderr, 3);
+  assert.equal(snap.pending.stderr, 3);
+  assert.equal(snap.occupied.total, 6);
+  assert.equal(snap.limitExceeded, false);
+
+  // 合计已满：stdout 再来一个字节立即超限，暂存清空但占用保留
+  assert.equal(b.push('stdout', Buffer.from('A')), false);
+  snap = b.snapshot();
+  assert.equal(snap.limitExceeded, true);
+  assert.equal(snap.limitExceededStream, 'stdout');
+  assert.equal(snap.occupied.stdout, 3);
+  assert.equal(snap.occupied.stderr, 3);
+  assert.equal(snap.occupied.total, 6);
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.pending.stderr, 0);
+});
+
+test('T27 超限后继续 push 不得增加缓存或占用，仅 raw 继续记账', () => {
+  const b = createOutputBudget({ stdoutBytes: 4, stderrBytes: 4, totalBytes: 6 });
+  assert.equal(b.push('stdout', Buffer.from('ABCD')), true);
+  assert.equal(b.push('stdout', Buffer.from([0xe4])), false);
+  const before = b.snapshot();
+  assert.equal(before.limitExceeded, true);
+  assert.equal(before.occupied.total, 4);
+
+  assert.equal(b.push('stdout', Buffer.from('EFGH')), false);
+  assert.equal(b.push('stderr', Buffer.from('IJKL')), false);
+  assert.equal(b.push('stdout', Buffer.from([0xe4, 0xb8, 0xad])), false);
+  const after = b.snapshot();
+  assert.deepEqual(after.bytes, before.bytes);
+  assert.deepEqual(after.occupied, before.occupied);
+  assert.equal(after.stdout, 'ABCD');
+  assert.equal(after.stderr, '');
+  assert.equal(after.pending.stdout, 0);
+  assert.equal(after.pending.stderr, 0);
+  assert.ok(after.raw.total > before.raw.total);
+  assert.equal(after.limitExceeded, true);
+  assert.equal(after.limitExceededStream, 'stdout');
+});
+
+test('T28 非法 UTF-8 continuation bytes：按单字节放行并计费，不暂存、不卡住', () => {
+  const b = createOutputBudget({ stdoutBytes: 16, stderrBytes: 16, totalBytes: 32 });
+  // 孤立尾字节（0x80-0xBF）：视为单字节非法序列，直接作为完整字节放行
+  assert.equal(b.push('stdout', Buffer.from([0x80])), true);
+  let snap = b.snapshot();
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.bytes.stdout, 1);
+  assert.equal(snap.occupied.stdout, 1);
+  assert.equal(b.push('stdout', Buffer.from([0x80, 0xbf])), true);
+  snap = b.snapshot();
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.bytes.stdout, 3);
+  assert.equal(snap.occupied.stdout, 3);
+
+  // 首字节后跟非 continuation 字节：非法序列整体放行，不会卡在 pending
+  assert.equal(b.push('stdout', Buffer.from([0xe4])), true);
+  snap = b.snapshot();
+  assert.equal(snap.pending.stdout, 1);
+  assert.equal(snap.occupied.stdout, 4);
+  assert.equal(b.push('stdout', Buffer.from([0x41])), true);
+  snap = b.snapshot();
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.bytes.stdout, 5);
+  assert.equal(snap.occupied.stdout, 5);
+  assert.equal(snap.stdout, '\uFFFD\uFFFD\uFFFD\uFFFDA');
+  assert.equal(b.exceeded, false);
+
+  // 非法字节同样受预算约束：两个 continuation 恰好占满 2 字节预算，再来一个即超限
+  const b2 = createOutputBudget({ stdoutBytes: 2, stderrBytes: 16, totalBytes: 32 });
+  assert.equal(b2.push('stdout', Buffer.from([0x80, 0x80])), true);
+  assert.equal(b2.snapshot().bytes.stdout, 2);
+  assert.equal(b2.push('stdout', Buffer.from([0xbf])), false);
+  snap = b2.snapshot();
+  assert.equal(snap.limitExceeded, true);
+  assert.equal(snap.limitExceededStream, 'stdout');
+  assert.equal(snap.bytes.stdout, 2);
+  assert.equal(snap.occupied.stdout, 2);
+  assert.equal(snap.pending.stdout, 0);
+
+  // 非法序列不会产生超长 pending，合法 4 字节字符仍能正确还原
+  const b3 = createOutputBudget({ stdoutBytes: 64, stderrBytes: 64, totalBytes: 128 });
+  for (const byte of [0x80, 0xbf, 0xe4, 0x41, 0xf0, 0x9f, 0x98, 0x80, 0xff, 0x80]) {
+    assert.equal(b3.push('stdout', Buffer.from([byte])), true);
+    assert.ok(b3.snapshot().pending.stdout <= UTF8_MAX_PENDING);
+  }
+  assert.equal(b3.snapshot().limitExceeded, false);
+  assert.ok(b3.snapshot().stdout.includes('😀'));
+});
+
+/* ------------------------------------------------------------------ */
+/* F3：UTF-8 非法序列判定（F3-01 - F3-19）                              */
+/* ------------------------------------------------------------------ */
+
+/** 统一校验预算不变量：占用/缓存/暂存均不得超过配置上限，超限状态与错误码一致 */
+function assertBudgetInvariants(snap, limits, label = '') {
+  assert.ok(snap.occupied.stdout <= limits.stdoutBytes, `${label} occupied.stdout 超限`);
+  assert.ok(snap.occupied.stderr <= limits.stderrBytes, `${label} occupied.stderr 超限`);
+  assert.ok(snap.occupied.total <= limits.totalBytes, `${label} occupied.total 超限`);
+  assert.ok(snap.bytes.stdout <= snap.occupied.stdout, `${label} bytes.stdout 超过占用`);
+  assert.ok(snap.bytes.stderr <= snap.occupied.stderr, `${label} bytes.stderr 超过占用`);
+  assert.ok(snap.bytes.total <= snap.occupied.total, `${label} bytes.total 超过占用`);
+  assert.equal(snap.occupied.total, snap.occupied.stdout + snap.occupied.stderr);
+  assert.equal(snap.bytes.total, snap.bytes.stdout + snap.bytes.stderr);
+  assert.ok(snap.pending.stdout <= UTF8_MAX_PENDING, `${label} pending.stdout 超上限`);
+  assert.ok(snap.pending.stderr <= UTF8_MAX_PENDING, `${label} pending.stderr 超上限`);
+  if (snap.limitExceeded) {
+    assert.equal(snap.limitCode, OUTPUT_LIMIT_CODE);
+    assert.ok(snap.limitExceededStream === 'stdout' || snap.limitExceededStream === 'stderr');
+  } else {
+    assert.equal(snap.limitCode, null);
+    assert.equal(snap.limitExceededStream, null);
+  }
+  return snap;
+}
+
+test('F3-01 E0 80：第二字节落入 overlong 区间（80-9F），立即判非法不暂存', () => {
+  assert.equal(utf8SecondByteValid(0xe0, 0x80), false);
+  assert.equal(utf8SecondByteValid(0xe0, 0x9f), false);
+  assert.equal(utf8SecondByteValid(0xe0, 0xa0), true);
+  const limits = { stdoutBytes: 16, stderrBytes: 16, totalBytes: 32 };
+  const b = createOutputBudget(limits);
+  assert.equal(b.push('stdout', Buffer.from([0xe0, 0x80])), true);
+  const snap = assertBudgetInvariants(b.snapshot(), limits, 'F3-01');
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.bytes.stdout, 2);
+  assert.equal(snap.bytes.stderr, 0);
+  assert.equal(snap.bytes.total, 2);
+  assert.equal(snap.occupied.stdout, 2);
+  assert.equal(snap.occupied.stderr, 0);
+  assert.equal(snap.occupied.total, 2);
+  assert.equal(snap.limitExceeded, false);
+  assert.equal(snap.limitCode, null);
+  assert.equal(snap.stdout, '\uFFFD\uFFFD');
+  assert.equal(snap.stderr, '');
+});
+
+test('F3-02 ED A0：第二字节落入代理区（A0-BF），立即判非法不暂存', () => {
+  assert.equal(utf8SecondByteValid(0xed, 0x9f), true);
+  assert.equal(utf8SecondByteValid(0xed, 0xa0), false);
+  const limits = { stdoutBytes: 16, stderrBytes: 16, totalBytes: 32 };
+  const b = createOutputBudget(limits);
+  assert.equal(b.push('stdout', Buffer.from([0xed, 0xa0])), true);
+  const snap = assertBudgetInvariants(b.snapshot(), limits, 'F3-02');
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.bytes.stdout, 2);
+  assert.equal(snap.bytes.stderr, 0);
+  assert.equal(snap.bytes.total, 2);
+  assert.equal(snap.occupied.stdout, 2);
+  assert.equal(snap.occupied.stderr, 0);
+  assert.equal(snap.occupied.total, 2);
+  assert.equal(snap.limitExceeded, false);
+  assert.equal(snap.limitCode, null);
+  assert.equal(snap.stdout, '\uFFFD\uFFFD');
+});
+
+test('F3-03 F0 80：第二字节落入 overlong 区间（80-8F），立即判非法不暂存', () => {
+  assert.equal(utf8SecondByteValid(0xf0, 0x8f), false);
+  assert.equal(utf8SecondByteValid(0xf0, 0x90), true);
+  const limits = { stdoutBytes: 16, stderrBytes: 16, totalBytes: 32 };
+  const b = createOutputBudget(limits);
+  assert.equal(b.push('stdout', Buffer.from([0xf0, 0x80])), true);
+  const snap = assertBudgetInvariants(b.snapshot(), limits, 'F3-03');
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.bytes.stdout, 2);
+  assert.equal(snap.bytes.stderr, 0);
+  assert.equal(snap.bytes.total, 2);
+  assert.equal(snap.occupied.stdout, 2);
+  assert.equal(snap.occupied.stderr, 0);
+  assert.equal(snap.occupied.total, 2);
+  assert.equal(snap.limitExceeded, false);
+  assert.equal(snap.limitCode, null);
+  assert.equal(snap.stdout, '\uFFFD\uFFFD');
+});
+
+test('F3-04 F4 90：第二字节超出 U+10FFFF（90-BF），立即判非法不暂存', () => {
+  assert.equal(utf8SecondByteValid(0xf4, 0x8f), true);
+  assert.equal(utf8SecondByteValid(0xf4, 0x90), false);
+  const limits = { stdoutBytes: 16, stderrBytes: 16, totalBytes: 32 };
+  const b = createOutputBudget(limits);
+  assert.equal(b.push('stdout', Buffer.from([0xf4, 0x90])), true);
+  const snap = assertBudgetInvariants(b.snapshot(), limits, 'F3-04');
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.bytes.stdout, 2);
+  assert.equal(snap.bytes.stderr, 0);
+  assert.equal(snap.bytes.total, 2);
+  assert.equal(snap.occupied.stdout, 2);
+  assert.equal(snap.occupied.stderr, 0);
+  assert.equal(snap.occupied.total, 2);
+  assert.equal(snap.limitExceeded, false);
+  assert.equal(snap.limitCode, null);
+  assert.equal(snap.stdout, '\uFFFD\uFFFD');
+});
+
+test('F3-05 C0 80：C0/C1 非法首字节按单字节放行', () => {
+  assert.equal(utf8CharLength(0xc0), 0);
+  assert.equal(utf8CharLength(0xc1), 0);
+  const limits = { stdoutBytes: 16, stderrBytes: 16, totalBytes: 32 };
+  const b = createOutputBudget(limits);
+  assert.equal(b.push('stdout', Buffer.from([0xc0, 0x80])), true);
+  assert.equal(b.push('stdout', Buffer.from([0xc1, 0xbf])), true);
+  const snap = assertBudgetInvariants(b.snapshot(), limits, 'F3-05');
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.bytes.stdout, 4);
+  assert.equal(snap.bytes.stderr, 0);
+  assert.equal(snap.bytes.total, 4);
+  assert.equal(snap.occupied.stdout, 4);
+  assert.equal(snap.occupied.stderr, 0);
+  assert.equal(snap.occupied.total, 4);
+  assert.equal(snap.limitExceeded, false);
+  assert.equal(snap.limitCode, null);
+  assert.equal(snap.stdout, '\uFFFD\uFFFD\uFFFD\uFFFD');
+});
+
+test('F3-06 F5 80：F5-FF 非法首字节按单字节放行', () => {
+  assert.equal(utf8CharLength(0xf5), 0);
+  assert.equal(utf8CharLength(0xff), 0);
+  const limits = { stdoutBytes: 16, stderrBytes: 16, totalBytes: 32 };
+  const b = createOutputBudget(limits);
+  assert.equal(b.push('stdout', Buffer.from([0xf5, 0x80])), true);
+  assert.equal(b.push('stdout', Buffer.from([0xff, 0x41])), true);
+  const snap = assertBudgetInvariants(b.snapshot(), limits, 'F3-06');
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.bytes.stdout, 4);
+  assert.equal(snap.bytes.stderr, 0);
+  assert.equal(snap.bytes.total, 4);
+  assert.equal(snap.occupied.stdout, 4);
+  assert.equal(snap.occupied.stderr, 0);
+  assert.equal(snap.occupied.total, 4);
+  assert.equal(snap.limitExceeded, false);
+  assert.equal(snap.limitCode, null);
+  assert.equal(snap.stdout, '\uFFFD\uFFFD\uFFFDA');
+});
+
+test('F3-07 孤立 continuation byte：不进入 pending，直接计费放行', () => {
+  const limits = { stdoutBytes: 16, stderrBytes: 16, totalBytes: 32 };
+  const b = createOutputBudget(limits);
+  assert.equal(b.push('stdout', Buffer.from([0x80])), true);
+  let snap = assertBudgetInvariants(b.snapshot(), limits, 'F3-07-1');
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.bytes.stdout, 1);
+  assert.equal(snap.occupied.stdout, 1);
+  assert.equal(snap.limitExceeded, false);
+  assert.equal(snap.limitCode, null);
+  assert.equal(snap.stdout, '\uFFFD');
+
+  assert.equal(b.push('stdout', Buffer.from([0xbf, 0x80])), true);
+  snap = assertBudgetInvariants(b.snapshot(), limits, 'F3-07-2');
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.bytes.stdout, 3);
+  assert.equal(snap.bytes.stderr, 0);
+  assert.equal(snap.bytes.total, 3);
+  assert.equal(snap.occupied.stdout, 3);
+  assert.equal(snap.occupied.stderr, 0);
+  assert.equal(snap.occupied.total, 3);
+  assert.equal(snap.limitExceeded, false);
+  assert.equal(snap.limitCode, null);
+  assert.equal(snap.stdout, '\uFFFD\uFFFD\uFFFD');
+});
+
+test('F3-08 合法首字节 / continuation 后跟 ASCII：不会无限等待，立即放行', () => {
+  const limits = { stdoutBytes: 16, stderrBytes: 16, totalBytes: 32 };
+  const b = createOutputBudget(limits);
+  // 单独一个合法首字节仍可能合法，允许暂存
+  assert.equal(b.push('stdout', Buffer.from([0xe4])), true);
+  let snap = assertBudgetInvariants(b.snapshot(), limits, 'F3-08-pending');
+  assert.equal(snap.pending.stdout, 1);
+  assert.equal(snap.bytes.stdout, 0);
+  assert.equal(snap.occupied.stdout, 1);
+  assert.equal(snap.limitExceeded, false);
+
+  // 第二字节是 ASCII：序列确定非法，不得继续等待
+  assert.equal(b.push('stdout', Buffer.from([0x41])), true);
+  snap = assertBudgetInvariants(b.snapshot(), limits, 'F3-08-ascii');
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.bytes.stdout, 2);
+  assert.equal(snap.bytes.stderr, 0);
+  assert.equal(snap.bytes.total, 2);
+  assert.equal(snap.occupied.stdout, 2);
+  assert.equal(snap.occupied.stderr, 0);
+  assert.equal(snap.occupied.total, 2);
+  assert.equal(snap.limitExceeded, false);
+  assert.equal(snap.limitCode, null);
+  assert.equal(snap.stdout, '\uFFFDA');
+
+  // 孤立 continuation 后跟 ASCII：前面的非法字节立即放行
+  assert.equal(b.push('stdout', Buffer.from([0x80])), true);
+  assert.equal(b.snapshot().pending.stdout, 0);
+  assert.equal(b.push('stdout', Buffer.from([0x42])), true);
+  snap = assertBudgetInvariants(b.snapshot(), limits, 'F3-08-cont');
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.bytes.stdout, 4);
+  assert.equal(snap.occupied.stdout, 4);
+  assert.equal(snap.occupied.total, 4);
+  assert.equal(snap.limitExceeded, false);
+  assert.equal(snap.limitCode, null);
+  assert.equal(snap.stdout, '\uFFFDA\uFFFDB');
+});
+
+test('F3-09 非法序列分多个 Buffer 到达：最终处理正确且不残留 pending', () => {
+  // 合法首字节 + 非法第二字节：首字节先暂存，第二字节到达后立即判非法并整体放行
+  const validLeadPairs = [
+    [0xe0, 0x80],
+    [0xed, 0xa0],
+    [0xf0, 0x80],
+    [0xf4, 0x90],
+  ];
+  for (const [lead, second] of validLeadPairs) {
+    const limits = { stdoutBytes: 16, stderrBytes: 16, totalBytes: 32 };
+    const b = createOutputBudget(limits);
+    assert.equal(b.push('stdout', Buffer.from([lead])), true);
+    let snap = assertBudgetInvariants(b.snapshot(), limits, 'F3-09-lead');
+    assert.equal(snap.pending.stdout, 1, `${lead.toString(16)} 单独首字节应暂存`);
+    assert.equal(snap.bytes.stdout, 0);
+    assert.equal(snap.occupied.stdout, 1);
+    assert.equal(snap.occupied.total, 1);
+    assert.equal(snap.limitExceeded, false);
+    assert.equal(snap.limitCode, null);
+
+    assert.equal(b.push('stdout', Buffer.from([second])), true);
+    snap = assertBudgetInvariants(b.snapshot(), limits, 'F3-09-second');
+    assert.equal(snap.pending.stdout, 0);
+    assert.equal(snap.bytes.stdout, 2);
+    assert.equal(snap.bytes.stderr, 0);
+    assert.equal(snap.bytes.total, 2);
+    assert.equal(snap.occupied.stdout, 2);
+    assert.equal(snap.occupied.stderr, 0);
+    assert.equal(snap.occupied.total, 2);
+    assert.equal(snap.limitExceeded, false);
+    assert.equal(snap.limitCode, null);
+    assert.equal(snap.stdout, '\uFFFD\uFFFD');
+  }
+
+  // 非法首字节（C0/C1、F5-FF）：单独到达时就按单字节放行，不暂存
+  const invalidLeadPairs = [
+    [0xc0, 0x80],
+    [0xc1, 0x80],
+    [0xf5, 0x80],
+    [0xff, 0x80],
+  ];
+  for (const [lead, second] of invalidLeadPairs) {
+    const limits = { stdoutBytes: 16, stderrBytes: 16, totalBytes: 32 };
+    const b = createOutputBudget(limits);
+    assert.equal(b.push('stdout', Buffer.from([lead])), true);
+    let snap = assertBudgetInvariants(b.snapshot(), limits, 'F3-09-invalid-lead');
+    assert.equal(snap.pending.stdout, 0, `${lead.toString(16)} 非法首字节不得暂存`);
+    assert.equal(snap.bytes.stdout, 1);
+    assert.equal(snap.occupied.stdout, 1);
+    assert.equal(snap.occupied.total, 1);
+    assert.equal(snap.limitExceeded, false);
+    assert.equal(snap.limitCode, null);
+
+    assert.equal(b.push('stdout', Buffer.from([second])), true);
+    snap = assertBudgetInvariants(b.snapshot(), limits, 'F3-09-invalid-second');
+    assert.equal(snap.pending.stdout, 0);
+    assert.equal(snap.bytes.stdout, 2);
+    assert.equal(snap.bytes.stderr, 0);
+    assert.equal(snap.bytes.total, 2);
+    assert.equal(snap.occupied.stdout, 2);
+    assert.equal(snap.occupied.stderr, 0);
+    assert.equal(snap.occupied.total, 2);
+    assert.equal(snap.limitExceeded, false);
+    assert.equal(snap.limitCode, null);
+    assert.equal(snap.stdout, '\uFFFD\uFFFD');
+  }
+
+  // 合法前缀分片暂存，第三字节为非法续字节时整体放行，不再等待
+  const limits = { stdoutBytes: 16, stderrBytes: 16, totalBytes: 32 };
+  const b = createOutputBudget(limits);
+  assert.equal(b.push('stdout', Buffer.from([0xf0, 0x90])), true);
+  assert.equal(b.push('stdout', Buffer.from([0x80])), true);
+  let snap = assertBudgetInvariants(b.snapshot(), limits, 'F3-09-valid-prefix');
+  assert.equal(snap.pending.stdout, 3);
+  assert.equal(snap.bytes.stdout, 0);
+  assert.equal(snap.occupied.stdout, 3);
+  assert.equal(snap.limitExceeded, false);
+  assert.equal(b.push('stdout', Buffer.from([0x41])), true);
+  snap = assertBudgetInvariants(b.snapshot(), limits, 'F3-09-flush');
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.bytes.stdout, 4);
+  assert.equal(snap.occupied.stdout, 4);
+  assert.equal(snap.occupied.total, 4);
+  assert.equal(snap.limitExceeded, false);
+  assert.equal(snap.limitCode, null);
+  assert.equal(snap.stdout, '\uFFFDA');
+});
+
+test('F3-10 非法序列后接合法中文：中文正确保存，字节计费准确', () => {
+  const limits = { stdoutBytes: 16, stderrBytes: 16, totalBytes: 32 };
+  const b = createOutputBudget(limits);
+  assert.equal(b.push('stdout', Buffer.from([0xe0, 0x80])), true);
+  assert.equal(b.push('stdout', Buffer.from('中', 'utf8')), true);
+  let snap = assertBudgetInvariants(b.snapshot(), limits, 'F3-10-split');
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.bytes.stdout, 5);
+  assert.equal(snap.bytes.stderr, 0);
+  assert.equal(snap.bytes.total, 5);
+  assert.equal(snap.occupied.stdout, 5);
+  assert.equal(snap.occupied.stderr, 0);
+  assert.equal(snap.occupied.total, 5);
+  assert.equal(snap.limitExceeded, false);
+  assert.equal(snap.limitCode, null);
+  assert.equal(snap.stdout, '\uFFFD\uFFFD中');
+
+  // 同一 Buffer 内非法序列紧邻中文
+  const b2 = createOutputBudget(limits);
+  assert.equal(b2.push('stdout', Buffer.from([0xed, 0xa0, 0xe4, 0xb8, 0xad])), true);
+  snap = assertBudgetInvariants(b2.snapshot(), limits, 'F3-10-same');
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.bytes.stdout, 5);
+  assert.equal(snap.occupied.stdout, 5);
+  assert.equal(snap.limitExceeded, false);
+  assert.equal(snap.limitCode, null);
+  assert.equal(snap.stdout, '\uFFFD\uFFFD中');
+});
+
+test('F3-11 非法序列后接合法四字节字符：Emoji 正确保存', () => {
+  const limits = { stdoutBytes: 16, stderrBytes: 16, totalBytes: 32 };
+  const b = createOutputBudget(limits);
+  assert.equal(b.push('stdout', Buffer.from([0xed, 0xa0])), true);
+  assert.equal(b.push('stdout', Buffer.from([0xf0, 0x9f])), true);
+  assert.equal(b.push('stdout', Buffer.from([0x98, 0x80])), true);
+  let snap = assertBudgetInvariants(b.snapshot(), limits, 'F3-11-split');
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.bytes.stdout, 6);
+  assert.equal(snap.bytes.stderr, 0);
+  assert.equal(snap.bytes.total, 6);
+  assert.equal(snap.occupied.stdout, 6);
+  assert.equal(snap.occupied.stderr, 0);
+  assert.equal(snap.occupied.total, 6);
+  assert.equal(snap.limitExceeded, false);
+  assert.equal(snap.limitCode, null);
+  assert.equal(snap.stdout, '\uFFFD\uFFFD😀');
+
+  // 同一 Buffer 内非法序列紧邻 Emoji
+  const b2 = createOutputBudget(limits);
+  const buf = Buffer.concat([Buffer.from([0xed, 0xa0]), Buffer.from('😀', 'utf8')]);
+  assert.equal(b2.push('stdout', buf), true);
+  snap = assertBudgetInvariants(b2.snapshot(), limits, 'F3-11-same');
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.bytes.stdout, 6);
+  assert.equal(snap.occupied.stdout, 6);
+  assert.equal(snap.occupied.total, 6);
+  assert.equal(snap.limitExceeded, false);
+  assert.equal(snap.limitCode, null);
+  assert.equal(snap.stdout, '\uFFFD\uFFFD😀');
+});
+
+test('F3-12 非法序列占满单流预算：后续输入触发单流超限', () => {
+  const limits = { stdoutBytes: 2, stderrBytes: 16, totalBytes: 32 };
+  const b = createOutputBudget(limits);
+  assert.equal(b.push('stdout', Buffer.from([0xe0, 0x80])), true);
+  let snap = assertBudgetInvariants(b.snapshot(), limits, 'F3-12-fill');
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.bytes.stdout, 2);
+  assert.equal(snap.occupied.stdout, 2);
+  assert.equal(snap.occupied.total, 2);
+  assert.equal(snap.limitExceeded, false);
+  assert.equal(snap.limitCode, null);
+
+  assert.equal(b.push('stdout', Buffer.from('A')), false);
+  snap = assertBudgetInvariants(b.snapshot(), limits, 'F3-12-over');
+  assert.equal(snap.limitExceeded, true);
+  assert.equal(snap.limitExceededStream, 'stdout');
+  assert.equal(snap.limitCode, OUTPUT_LIMIT_CODE);
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.bytes.stdout, 2);
+  assert.equal(snap.bytes.stderr, 0);
+  assert.equal(snap.bytes.total, 2);
+  assert.equal(snap.occupied.stdout, 2);
+  assert.equal(snap.occupied.stderr, 0);
+  assert.equal(snap.occupied.total, 2);
+  assert.equal(snap.stdout, '\uFFFD\uFFFD');
+  assert.equal(snap.stderr, '');
+});
+
+test('F3-13 非法序列占满总预算：后续输入触发总预算超限', () => {
+  const limits = { stdoutBytes: 16, stderrBytes: 16, totalBytes: 2 };
+  const b = createOutputBudget(limits);
+  assert.equal(b.push('stderr', Buffer.from([0xed, 0xa0])), true);
+  let snap = assertBudgetInvariants(b.snapshot(), limits, 'F3-13-fill');
+  assert.equal(snap.pending.stderr, 0);
+  assert.equal(snap.bytes.stderr, 2);
+  assert.equal(snap.bytes.stdout, 0);
+  assert.equal(snap.bytes.total, 2);
+  assert.equal(snap.occupied.stderr, 2);
+  assert.equal(snap.occupied.stdout, 0);
+  assert.equal(snap.occupied.total, 2);
+  assert.equal(snap.limitExceeded, false);
+  assert.equal(snap.limitCode, null);
+
+  assert.equal(b.push('stdout', Buffer.from('A')), false);
+  snap = assertBudgetInvariants(b.snapshot(), limits, 'F3-13-over');
+  assert.equal(snap.limitExceeded, true);
+  assert.equal(snap.limitExceededStream, 'stdout');
+  assert.equal(snap.limitCode, OUTPUT_LIMIT_CODE);
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.pending.stderr, 0);
+  assert.equal(snap.bytes.stdout, 0);
+  assert.equal(snap.bytes.stderr, 2);
+  assert.equal(snap.bytes.total, 2);
+  assert.equal(snap.occupied.stdout, 0);
+  assert.equal(snap.occupied.stderr, 2);
+  assert.equal(snap.occupied.total, 2);
+  assert.equal(snap.stdout, '');
+  assert.equal(snap.stderr, '\uFFFD\uFFFD');
+});
+
+test('F3-14 非法序列后调用 stop：不得退还已占用预算，也不撤销超限状态', () => {
+  const limits = { stdoutBytes: 8, stderrBytes: 8, totalBytes: 16 };
+  const b = createOutputBudget(limits);
+  assert.equal(b.push('stdout', Buffer.from([0xe0, 0x80])), true);
+  assert.equal(b.push('stdout', Buffer.from([0xe4])), true);
+  let snap = assertBudgetInvariants(b.snapshot(), limits, 'F3-14-before-stop');
+  assert.equal(snap.pending.stdout, 1);
+  assert.equal(snap.bytes.stdout, 2);
+  assert.equal(snap.occupied.stdout, 3);
+  assert.equal(snap.occupied.total, 3);
+  assert.equal(snap.limitExceeded, false);
+  assert.equal(snap.limitCode, null);
+
+  b.stop();
+  snap = assertBudgetInvariants(b.snapshot(), limits, 'F3-14-after-stop');
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.bytes.stdout, 2);
+  assert.equal(snap.bytes.stderr, 0);
+  assert.equal(snap.bytes.total, 2);
+  assert.equal(snap.occupied.stdout, 3, 'stop 丢弃 pending 不得退还已占用预算');
+  assert.equal(snap.occupied.stderr, 0);
+  assert.equal(snap.occupied.total, 3);
+  assert.equal(snap.limitExceeded, false);
+  assert.equal(snap.limitCode, null);
+  assert.equal(snap.stdout, '\uFFFD\uFFFD');
+  assert.equal(b.push('stdout', Buffer.from('A')), false);
+  assert.equal(b.snapshot().bytes.stdout, 2);
+  assert.equal(b.snapshot().occupied.stdout, 3);
+
+  // 非法序列已触发超限后再 stop：状态不可撤销
+  const overLimits = { stdoutBytes: 2, stderrBytes: 16, totalBytes: 32 };
+  const b2 = createOutputBudget(overLimits);
+  assert.equal(b2.push('stdout', Buffer.from([0xe0, 0x80])), true);
+  assert.equal(b2.push('stdout', Buffer.from('A')), false);
+  b2.stop();
+  snap = assertBudgetInvariants(b2.snapshot(), overLimits, 'F3-14-over-stop');
+  assert.equal(snap.limitExceeded, true);
+  assert.equal(snap.limitExceededStream, 'stdout');
+  assert.equal(snap.limitCode, OUTPUT_LIMIT_CODE);
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.bytes.stdout, 2);
+  assert.equal(snap.occupied.stdout, 2);
+  assert.equal(snap.occupied.total, 2);
+  assert.equal(snap.stdout, '\uFFFD\uFFFD');
+});
+
+test('F3-15 非法序列在预算不足时到达：不得突破单流或总预算', () => {
+  // 预算只有 1 字节：2 字节非法序列放不下，立即超限且不保留完整缓存
+  const limits1 = { stdoutBytes: 1, stderrBytes: 16, totalBytes: 32 };
+  const b1 = createOutputBudget(limits1);
+  assert.equal(b1.push('stdout', Buffer.from([0xe0, 0x80])), false);
+  let snap = assertBudgetInvariants(b1.snapshot(), limits1, 'F3-15-budget1');
+  assert.equal(snap.limitExceeded, true);
+  assert.equal(snap.limitExceededStream, 'stdout');
+  assert.equal(snap.limitCode, OUTPUT_LIMIT_CODE);
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.bytes.stdout, 0);
+  assert.equal(snap.bytes.stderr, 0);
+  assert.equal(snap.bytes.total, 0);
+  assert.equal(snap.occupied.stdout, 1);
+  assert.equal(snap.occupied.stderr, 0);
+  assert.equal(snap.occupied.total, 1);
+  assert.equal(snap.stdout, '');
+
+  // 预算 2 字节：非法序列恰好占满，多出的 ASCII 被丢弃并置超限
+  const limits2 = { stdoutBytes: 2, stderrBytes: 16, totalBytes: 32 };
+  const b2 = createOutputBudget(limits2);
+  assert.equal(b2.push('stdout', Buffer.from([0xe0, 0x80, 0x41])), false);
+  snap = assertBudgetInvariants(b2.snapshot(), limits2, 'F3-15-budget2');
+  assert.equal(snap.limitExceeded, true);
+  assert.equal(snap.limitExceededStream, 'stdout');
+  assert.equal(snap.limitCode, OUTPUT_LIMIT_CODE);
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.bytes.stdout, 2);
+  assert.equal(snap.bytes.stderr, 0);
+  assert.equal(snap.bytes.total, 2);
+  assert.equal(snap.occupied.stdout, 2);
+  assert.equal(snap.occupied.stderr, 0);
+  assert.equal(snap.occupied.total, 2);
+  assert.equal(snap.stdout, '\uFFFD\uFFFD');
+});
+
+test('F3-16 多种非法字节连续混合：pending 始终有界，占用与保留不越界', () => {
+  const limits = { stdoutBytes: 64, stderrBytes: 64, totalBytes: 128 };
+  const b = createOutputBudget(limits);
+  const bytes = [
+    0x80, 0xc0, 0xc1, 0xf5, 0xff, 0xe0, 0x80, 0xed, 0xa0, 0xf0, 0x80, 0xf4, 0x90, 0xf0, 0x90, 0x80,
+    0x41,
+  ];
+  let maxPending = 0;
+  for (let i = 0; i < bytes.length; i += 1) {
+    assert.equal(b.push('stdout', Buffer.from([bytes[i]])), true);
+    const snap = assertBudgetInvariants(b.snapshot(), limits, `F3-16-${i}`);
+    maxPending = Math.max(maxPending, snap.pending.stdout);
+    assert.ok(snap.pending.stdout <= UTF8_MAX_PENDING);
+    assert.equal(snap.occupied.stdout, i + 1, '每个到达字节都必须立即计入占用');
+    assert.equal(snap.occupied.stderr, 0);
+    assert.equal(snap.occupied.total, i + 1);
+    assert.ok(snap.bytes.stdout <= snap.occupied.stdout);
+    assert.equal(snap.bytes.stderr, 0);
+    assert.ok(snap.bytes.total <= snap.occupied.total);
+    assert.equal(snap.limitExceeded, false);
+    assert.equal(snap.limitCode, null);
+  }
+  const snap = assertBudgetInvariants(b.snapshot(), limits, 'F3-16-final');
+  assert.equal(maxPending, UTF8_MAX_PENDING, '合法 4 字节前缀应能暂存到上限 3 且不超过');
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.bytes.stdout, bytes.length);
+  assert.equal(snap.bytes.total, bytes.length);
+  assert.equal(snap.occupied.stdout, bytes.length);
+  assert.equal(snap.occupied.total, bytes.length);
+  assert.equal(snap.limitExceeded, false);
+  assert.equal(snap.limitCode, null);
+  assert.ok(snap.stdout.endsWith('A'));
+  assert.ok(snap.stdout.includes('\uFFFD'));
+});
+
+test('F3-17 合法 UTF-8 分片输入回归：不产生替换字符，计费准确', () => {
+  const text = '中é😀A中';
+  const raw = Buffer.from(text, 'utf8');
+  const limits = { stdoutBytes: 64, stderrBytes: 64, totalBytes: 128 };
+  const b = createOutputBudget(limits);
+  const pattern = [1, 2, 3, 1, 2, 1];
+  let offset = 0;
+  let step = 0;
+  while (offset < raw.length) {
+    const size = pattern[step % pattern.length];
+    const chunk = raw.subarray(offset, Math.min(offset + size, raw.length));
+    assert.equal(b.push('stdout', chunk), true);
+    const snap = assertBudgetInvariants(b.snapshot(), limits, `F3-17-${step}`);
+    assert.ok(snap.pending.stdout <= UTF8_MAX_PENDING);
+    assert.equal(snap.limitExceeded, false);
+    assert.equal(snap.limitCode, null);
+    offset += chunk.length;
+    step += 1;
+  }
+  const snap = assertBudgetInvariants(b.snapshot(), limits, 'F3-17-final');
+  assert.equal(snap.stdout, text);
+  assert.ok(!snap.stdout.includes('\uFFFD'));
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.bytes.stdout, raw.length);
+  assert.equal(snap.bytes.stderr, 0);
+  assert.equal(snap.bytes.total, raw.length);
+  assert.equal(snap.occupied.stdout, raw.length);
+  assert.equal(snap.occupied.stderr, 0);
+  assert.equal(snap.occupied.total, raw.length);
+  assert.equal(snap.limitExceeded, false);
+  assert.equal(snap.limitCode, null);
+});
+
+test('F3-18 非法序列与合法字符交替输入：字节计费准确，合法字符完整保存', () => {
+  const limits = { stdoutBytes: 64, stderrBytes: 64, totalBytes: 128 };
+  const b = createOutputBudget(limits);
+  const chunks = [
+    Buffer.from([0xe0, 0x80]),
+    Buffer.from([0xe4]),
+    Buffer.from([0xb8, 0xad]),
+    Buffer.from([0xc0]),
+    Buffer.from([0x41]),
+    Buffer.from([0xf4, 0x90]),
+    Buffer.from([0xf0, 0x9f]),
+    Buffer.from([0x98, 0x80]),
+    Buffer.from([0x80]),
+  ];
+  let total = 0;
+  for (let i = 0; i < chunks.length; i += 1) {
+    assert.equal(b.push('stdout', chunks[i]), true);
+    total += chunks[i].length;
+    const snap = assertBudgetInvariants(b.snapshot(), limits, `F3-18-${i}`);
+    assert.ok(snap.pending.stdout <= UTF8_MAX_PENDING);
+    assert.equal(snap.occupied.stdout, total);
+    assert.equal(snap.occupied.stderr, 0);
+    assert.equal(snap.occupied.total, total);
+    assert.equal(snap.bytes.stdout, snap.occupied.stdout - snap.pending.stdout);
+    assert.equal(snap.bytes.stderr, 0);
+    assert.equal(snap.bytes.total, snap.bytes.stdout);
+    assert.equal(snap.limitExceeded, false);
+    assert.equal(snap.limitCode, null);
+  }
+  const snap = assertBudgetInvariants(b.snapshot(), limits, 'F3-18-final');
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.bytes.stdout, total);
+  assert.equal(snap.bytes.stderr, 0);
+  assert.equal(snap.bytes.total, total);
+  assert.equal(snap.occupied.stdout, total);
+  assert.equal(snap.occupied.stderr, 0);
+  assert.equal(snap.occupied.total, total);
+  assert.equal(snap.limitExceeded, false);
+  assert.equal(snap.limitCode, null);
+  assert.equal(snap.stdout, '\uFFFD\uFFFD中\uFFFDA\uFFFD\uFFFD😀\uFFFD');
+  assert.equal(snap.stdout.replace(/\uFFFD/g, ''), '中A😀');
+});
+
+test('F3-19 positiveInt 对 Symbol 等不可转换值回退默认值，默认预算不变', () => {
+  const sym = Symbol('limit');
+  assert.deepEqual(resolveOutputLimits({ stdoutBytes: sym, stderrBytes: sym, totalBytes: sym }), OUTPUT_LIMIT_DEFAULTS);
+  assert.deepEqual(resolveOutputLimits({ stdoutBytes: sym, stderrBytes: 8, totalBytes: 16 }), {
+    stdoutBytes: OUTPUT_LIMIT_DEFAULTS.stdoutBytes,
+    stderrBytes: 8,
+    totalBytes: 16,
+  });
+  const throwing = {
+    valueOf() {
+      throw new Error('boom');
+    },
+  };
+  assert.deepEqual(resolveOutputLimits({ stdoutBytes: throwing }), OUTPUT_LIMIT_DEFAULTS);
+  const b = createOutputBudget({ stdoutBytes: sym });
+  assert.deepEqual(b.limits, OUTPUT_LIMIT_DEFAULTS);
+  assert.equal(OUTPUT_LIMIT_DEFAULTS.stdoutBytes, 4 * 1024 * 1024);
+  assert.equal(OUTPUT_LIMIT_DEFAULTS.stderrBytes, 4 * 1024 * 1024);
+  assert.equal(OUTPUT_LIMIT_DEFAULTS.totalBytes, 6 * 1024 * 1024);
 });
