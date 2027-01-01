@@ -2480,3 +2480,157 @@ test('R33-23-XPERF 括号族压力输入 1KB/10KB/100KB：耗时有界、无路�
   assert.equal(records.length, builders.length * sizes.length, '压力用例组合数量必须完整');
   console.log(`R33-23-XPERF 明细：${records.join(' | ')}`);
 });
+
+/* ===== R33-24M 混合括号类型导致路径提前截断（R33-24M-01） ===== */
+const R33_24_PREFIX = 'EACCES: permission denied, open ';
+
+/** 经真实调用链取脱敏后的 errorMessage */
+function probeR33_24(pathText) {
+  return probeReadErrorMessage(`${R33_24_PREFIX}${pathText}`, 'r24');
+}
+
+/** 混合括号路径必须整段脱敏：只剩占位符，不残留任何尾部片段 */
+function assertR33_24FullRedaction(pathText, tag) {
+  const message = probeR33_24(pathText);
+  assert.equal(message, `${R33_24_PREFIX}<path>`,
+    `R33-24M ${tag}：混合括号路径必须整段脱敏（${pathText}），实际 ${message}`);
+  for (const forbidden of ['secret', '.json', ']', ')']) {
+    assert.ok(!message.includes(forbidden),
+      `R33-24M ${tag}：不得残留 ${forbidden}（${message}）`);
+  }
+}
+
+/**
+ * 旧实现三个独立深度计数器：某类深度为 0 时，该类型闭合符被当成「分组外孤立闭合符」，
+ * 于是 `(a]secret).json` 在 `]` 处提前收手。有类型分组栈只认与栈顶配对的闭合符。
+ */
+test('R33-24M-A 圆括号与方括号混合：不得在其他类型闭合符处提前截断', () => {
+  const paths = [
+    'D:\\data\\report (a]secret).json',
+    'D:\\data\\report [a)secret].json',
+    'D:\\data\\report (a[b]c).json',
+    'D:\\data\\report [a(b)c].json',
+    'D:\\data\\report (a[b{c}]d).json',
+    'D:\\data\\report [a(b{c})d].json',
+    'D:\\data\\report (a[b{c[d]e}f]g).json',
+    'D:\\data\\report [a(b{c[d}e]f)g].json',
+  ];
+  for (const item of paths) {
+    assertR33_24FullRedaction(item, 'A');
+  }
+});
+
+test('R33-24M-B 花括号混合：花括号内外其他类型闭合符都属路径内容', () => {
+  const paths = [
+    'D:\\data\\report {a]secret}.json',
+    'D:\\data\\report {a)secret}.json',
+    'D:\\data\\report (a{b}c).json',
+    'D:\\data\\report [a{b}c].json',
+    'D:\\data\\report {a[b]c}.json',
+    'D:\\data\\report {a(b)c}.json',
+  ];
+  for (const item of paths) {
+    assertR33_24FullRedaction(item, 'B');
+  }
+});
+
+test('R33-24M-C 不匹配闭合符：分组内不配对的闭合符是路径名字符', () => {
+  const paths = [
+    'D:\\data\\report (secret].json',
+    'D:\\data\\report [secret).json',
+    'D:\\data\\report {secret).json',
+    'D:\\data\\report (secret}.json',
+    'D:\\data\\report [secret}.json',
+    'D:\\data\\report {secret].json',
+  ];
+  for (const item of paths) {
+    assertR33_24FullRedaction(item, 'C');
+  }
+});
+
+test('R33-24M-D 未闭合混合分组：安全吞到串尾，不得提前收手', () => {
+  const paths = [
+    'D:\\data\\report (a[b',
+    'D:\\data\\report [a{b',
+    'D:\\data\\report {a(b',
+    'D:\\data\\report (a[b{c',
+    'D:\\data\\report [a{b(c',
+    'D:\\data\\report {a(b[c',
+  ];
+  for (const item of paths) {
+    assertR33_24FullRedaction(item, 'D');
+  }
+});
+
+test('R33-24M-E 多路径混合：两条路径分别脱敏，连接词保留', () => {
+  const message = probeR33_24('D:\\data\\a (x]secret).json and D:\\backup\\b [y)secret].json');
+  assert.equal(message, `${R33_24_PREFIX}<path> and <path>`,
+    `R33-24M E：多路径混合必须分别脱敏，实际 ${message}`);
+  assert.ok(!message.includes('secret'), 'R33-24M E：不得残留路径尾部');
+});
+
+test('R33-24M-F POSIX 绝对路径混合括号', () => {
+  const paths = [
+    '/tmp/report (a]secret).json',
+    '/home/user/report [a)secret].json',
+    '/var/data/report {a]secret}.json',
+  ];
+  for (const item of paths) {
+    assertR33_24FullRedaction(item, 'F');
+  }
+});
+
+test('R33-24M-G UNC 路径混合括号', () => {
+  const paths = [
+    '\\\\server\\share\\report (a]secret).json',
+    '\\\\server\\share\\report [a)secret].json',
+    '\\\\server\\share\\report {a]secret}.json',
+  ];
+  for (const item of paths) {
+    assertR33_24FullRedaction(item, 'G');
+  }
+});
+
+test('R33-24M-H 既有边界规则不得回退：扩展名、括号后缀、连接词、file 协议', () => {
+  const expectations = [
+    ['file:///home/user/private/data.json', `${R33_24_PREFIX}<path>`],
+    ['D:\\data\\report.json (final) is locked', `${R33_24_PREFIX}<path> is locked`],
+    ['D:\\data\\report.json [backup] retry', `${R33_24_PREFIX}<path> retry`],
+    ['D:\\Alpha Beta\\report.json, retry', `${R33_24_PREFIX}<path>, retry`],
+    ['D:\\data\\a.json and D:\\backup\\b.json', `${R33_24_PREFIX}<path> and <path>`],
+  ];
+  for (const [item, expected] of expectations) {
+    assert.equal(probeR33_24(item), expected, `R33-24M H：既有边界规则不得回退（${item}）`);
+  }
+});
+
+test('R33-24M-I 普通文本、URL、MIME 不因分组栈改动而变色', () => {
+  const raws = [
+    'EACCES: permission denied',
+    'unsupported type application/json for upload',
+    'see the note [1] and (final) here',
+    'request to https://example.com/api/v1/data.json failed',
+  ];
+  for (const raw of raws) {
+    assert.equal(probeSanitizedMessage(raw, 'r24i'), raw, `R33-24M I：不得改动普通文本（${raw}）`);
+  }
+});
+
+test('R33-24M-J 混合括号大规模输入：整段脱敏且耗时可控', () => {
+  const unit = '(a]secret{b)tail}.json';
+  for (const size of [1024, 10 * 1024, 100 * 1024]) {
+    let body = 'D:\\data\\';
+    while (body.length < size) {
+      body += unit;
+    }
+    body = body.slice(0, size);
+    const startedAt = Date.now();
+    const message = probeR33_24(body);
+    const cost = Date.now() - startedAt;
+    assert.equal(message, `${R33_24_PREFIX}<path>`,
+      `R33-24M J：${size}B 混合括号必须整段脱敏，实际输出 ${message.length} 字符`);
+    assert.ok(!message.includes('secret'), `R33-24M J：${size}B 不得残留路径尾部`);
+    assert.ok(cost < 3000, `R33-24M J：${size}B 耗时必须可控（${cost}ms）`);
+    console.log(`R33-24M-J ${size}B ${cost}ms 输出${message.length}字符`);
+  }
+});

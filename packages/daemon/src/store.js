@@ -263,6 +263,9 @@ const RE_PATH_START = /(?<![\w.:\/])(?:file:\/{2,3}|\\\\|[A-Za-z]:[\\/]|\.\.?[\\
  */
 const PATH_JOIN_WORDS = new Set(['and', 'or', 'nor', 'but', 'then']);
 
+/** 分组起始符到配对闭合符的映射：混合括号路径必须按类型配对（R33-24-01） */
+const BRACKET_CLOSER = Object.freeze({ '(': ')', '[': ']', '{': '}' });
+
 /**
  * 下标 index 处是否是一条新路径的起点（判断「空格之后是不是下一条路径」）。
  * URL 也算起点：`.../a.js and https://x/y` 里的 `and` 是连接词，URL 不是路径。
@@ -301,7 +304,7 @@ function hasSeparatorAhead(text, from) {
  * 边界只认结构，且分「分组外」与「分组内」两套规则。
  *
  * 分组外（不在任何括号/方括号/花括号内）：
- * - 引号/换行、未配对的 `)` `]` `}`、`,` `;` `:` `.` 之后紧跟空格或串尾；
+ * - 引号/换行、不在任何分组内的孤立 `)` `]` `}`、`,` `;` `:` `.` 之后紧跟空格或串尾；
  * - 空格之后出现新的路径起点；
  * - 末段已带扩展名时，其后的孤立词视为描述（`... d.jsonl failed`）——
  *   这条依赖「扩展名」这个结构事实，不是靠词表猜；
@@ -309,9 +312,12 @@ function hasSeparatorAhead(text, from) {
  *   `report.json [backup]` 都可能是完整文件名，仅凭「有扩展名 + 括号闭合 +
  *   闭合后是边界」无法证明路径已经结束（R33-22-01 / R33-22-02）。
  *
- * 分组内（圆括号/方括号/花括号深度 > 0）：
+ * 分组内（有类型的括号分组栈非空）：
  * - 除引号与换行外一律按路径内容吞掉：空格、标点、扩展名都不构成边界。
- *   括号里的任何字符都可能是路径名的一部分，提前收手就是把路径片段漏进诊断响应。
+ *   括号里的任何字符都可能是路径名的一部分，提前收手就是把路径片段漏进诊断响应；
+ * - 分组按类型配对：只有与栈顶配对的闭合符才闭合分组，其他类型的闭合符属于路径名字符。
+ *   若改用三个独立深度计数器，`(a]secret).json` 里的 `]` 会被当成边界提前截断，
+ *   路径尾部 `secret).json` 整段漏进诊断响应（R33-24-01）。
  *
  * 未闭合的括号同样吞到串尾；识别不出的内容一律留在路径内。
  * 取舍固定为「宁可多吞描述，不可漏出路径」，不靠任何描述词表猜边界。
@@ -319,11 +325,11 @@ function hasSeparatorAhead(text, from) {
 function scanPathBodyEnd(text, bodyStart) {
   const length = text.length;
   let index = bodyStart;
-  let parenDepth = 0;
-  let bracketDepth = 0;
-  let braceDepth = 0;
+  // 有类型分组栈：只有与栈顶配对的闭合符才闭合分组。
+  // 混合括号下其他类型的闭合符属于路径名字符，不能当边界（R33-24-01）。
+  const groupStack = [];
   let hasExtension = false;
-  const insideGroup = () => parenDepth > 0 || bracketDepth > 0 || braceDepth > 0;
+  const insideGroup = () => groupStack.length > 0;
   while (index < length) {
     const ch = text[index];
     if (ch === "'" || ch === '"' || ch === '\n' || ch === '\r') break;
@@ -365,39 +371,20 @@ function scanPathBodyEnd(text, bodyStart) {
       index = next;
       continue;
     }
-    if (ch === '(') {
-      parenDepth += 1;
+    if (ch === '(' || ch === '[' || ch === '{') {
+      groupStack.push(BRACKET_CLOSER[ch]);
       index += 1;
       continue;
     }
-    if (ch === ')') {
-      if (parenDepth === 0) break;
-      parenDepth -= 1;
-      index += 1;
-      continue;
-    }
-    if (ch === '[') {
-      bracketDepth += 1;
-      index += 1;
-      continue;
-    }
-    if (ch === ']') {
-      if (bracketDepth === 0) break;
-      bracketDepth -= 1;
-      index += 1;
-      continue;
-    }
-    if (ch === '{') {
-      braceDepth += 1;
-      index += 1;
-      continue;
-    }
-    if (ch === '}') {
-      if (braceDepth > 0) {
-        braceDepth -= 1;
+    if (ch === ')' || ch === ']' || ch === '}') {
+      if (groupStack.length > 0) {
+        // 分组内：与栈顶配对才闭合分组，不配对的闭合符是路径名字符
+        if (groupStack[groupStack.length - 1] === ch) groupStack.pop();
         index += 1;
         continue;
       }
+      // 无分组时的孤立闭合符：`)` `]` 直接结束路径，`}` 沿用逗号族边界规则
+      if (ch !== '}') break;
       const next = index + 1;
       if (next >= length || text[next] === ' ' || text[next] === '\t') {
         if (!hasSeparatorAhead(text, next)) break;
