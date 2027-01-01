@@ -5,6 +5,7 @@ import path from 'node:path';
 import { translateEslintMessage } from './eslint-messages.js';
 import { noteLlmFailure, noteLlmSkip, noteLlmSuccess } from './health.js';
 import { ENGINE_STATUS } from '../../core/protocol.js';
+import { OUTPUT_LIMIT_CODE, createOutputBudget, resolveOutputLimits } from './output-limit.js';
 
 /**
  * 三层检查器，全部「可降级」：
@@ -322,6 +323,8 @@ export function runHeuristics(change) {
  */
 function runCommand(command, args, opts) {
   return new Promise((resolve) => {
+    // R43-A：一个子进程一份输出预算，stdout / stderr 共享合计额度
+    const budget = createOutputBudget(opts.outputLimits);
     const target = resolveLauncher(command, (args || []).map((a) => String(a)));
     if (!target.ok) {
       resolve({
@@ -330,6 +333,7 @@ function runCommand(command, args, opts) {
         stdout: '',
         stderr: '',
         unsafeLauncher: true,
+        limitExceeded: false,
       });
       return;
     }
@@ -339,30 +343,79 @@ function runCommand(command, args, opts) {
       env: process.env,
       windowsHide: true,
     });
-    let stdout = '';
-    let stderr = '';
     let done = false;
+
+    /** 收口：先停写再取快照，保证「输出内容」与「超限状态」是同一次观测 */
+    const settle = () => {
+      done = true;
+      budget.stop();
+      return budget.snapshot();
+    };
+
     const timer = setTimeout(() => {
-      if (!done) {
-        done = true;
-        child.kill();
-        resolve({ ok: false, reason: 'timeout', stdout, stderr });
-      }
+      if (done) return;
+      const out = settle();
+      child.kill();
+      // R43-A：超时后不再向结果缓存写入（进程未必真死了，输出可能还在涌来）
+      resolve({
+        ok: false,
+        reason: 'timeout',
+        timedOut: true,
+        stdout: out.stdout,
+        stderr: out.stderr,
+        limitExceeded: out.limitExceeded,
+        outputBytes: out.bytes,
+      });
     }, opts.timeoutMs);
 
-    child.stdout?.on('data', (d) => (stdout += d.toString()));
-    child.stderr?.on('data', (d) => (stderr += d.toString()));
+    // R43-A：按字节计费，超限后不再拼接后续 chunk；判定在 data 回调内完成
+    child.stdout?.on('data', (d) => {
+      if (done) return;
+      budget.push('stdout', d);
+    });
+    child.stderr?.on('data', (d) => {
+      if (done) return;
+      budget.push('stderr', d);
+    });
     child.on('error', (err) => {
       if (done) return;
-      done = true;
+      const out = settle();
       clearTimeout(timer);
-      resolve({ ok: false, reason: String(err?.message || err), stdout, stderr });
+      resolve({
+        ok: false,
+        reason: String(err?.message || err),
+        stdout: out.stdout,
+        stderr: out.stderr,
+        limitExceeded: out.limitExceeded,
+        outputBytes: out.bytes,
+      });
     });
     child.on('close', (code) => {
       if (done) return;
-      done = true;
+      const out = settle();
       clearTimeout(timer);
-      resolve({ ok: true, code, stdout, stderr });
+      // R43-A：超限说明输出已被截断，不能当成功交给解析器。残缺 JSON 只会解析出空
+      // findings，等于把「检查没跑完」洗成「没有发现问题」。
+      if (out.limitExceeded) {
+        resolve({
+          ok: false,
+          code,
+          reason: OUTPUT_LIMIT_CODE,
+          stdout: out.stdout,
+          stderr: out.stderr,
+          limitExceeded: true,
+          outputBytes: out.bytes,
+        });
+        return;
+      }
+      resolve({
+        ok: true,
+        code,
+        stdout: out.stdout,
+        stderr: out.stderr,
+        limitExceeded: false,
+        outputBytes: out.bytes,
+      });
     });
   });
 }
@@ -501,6 +554,7 @@ export async function runStatic(config, change) {
     };
   }
   if (!configured.length) notes.push(`static: 自动探测到 ${detected.length} 条本地检查`);
+  const outputLimits = resolveOutputLimits(config.static.outputLimits);
   let okCount = 0;
   let timeoutCount = 0;
   let failedCount = 0;
@@ -514,15 +568,25 @@ export async function runStatic(config, change) {
     const res = await runCommand(cmd.command, args, {
       cwd,
       timeoutMs: config.static.timeoutMs,
+      outputLimits,
     });
     if (!res.ok) {
       const reason = String(res.reason || '');
       const isTimeout = res.timedOut === true || /timeout|timed? ?out|超时|ETIMEDOUT/i.test(reason);
+      // R43-A：输出被硬上限截断 → 这次检查没有完整结果，既不能算通过，
+      // 也不能当成「零问题」，必须单列成独立失败原因。
+      const isOverLimit = res.limitExceeded === true || reason === OUTPUT_LIMIT_CODE;
       if (isTimeout) timeoutCount += 1;
       else failedCount += 1;
       lastError = {
-        code: isTimeout ? 'STATIC_TIMEOUT' : 'STATIC_COMMAND_FAILED',
-        message: reason,
+        code: isTimeout
+          ? 'STATIC_TIMEOUT'
+          : isOverLimit
+            ? 'STATIC_OUTPUT_LIMIT_EXCEEDED'
+            : 'STATIC_COMMAND_FAILED',
+        message: isOverLimit
+          ? `${OUTPUT_LIMIT_CODE}: 检查命令输出超过硬上限，结果不完整`
+          : reason,
         command: cmd.command,
       };
       notes.push(`static[${cmd.name || cmd.command}]: ${res.reason}`);

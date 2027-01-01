@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { resolveLauncher } from './win-launch.js';
+import { OUTPUT_LIMIT_CODE, createOutputBudget, resolveOutputLimits } from './output-limit.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { assertRepoName, gitRun, isGitRepo, normPath } from './repos.js';
@@ -216,12 +217,16 @@ export async function verifyIn(config, taskId, options = {}) {
   }
 
   const results = [];
+  const outputLimits = resolveOutputLimits(config.verify.outputLimits);
   for (const command of commands) {
     const started = Date.now();
-    const res = await runSpawn(command, cwd, config.verify.timeoutMs);
+    const res = await runSpawn(command, cwd, config.verify.timeoutMs, outputLimits);
     // R32：只有真实、明确的退出码 0 才算验证通过。信号终止（exitCode 为 null）、
     // 超时、spawn 失败都不是 0，旧实现把它们归一成 0 会让验证结果伪通过。
-    const passed = res.exitCode === 0 && !res.signal && !res.timedOut && !res.spawnError;
+    // R43-A：输出被硬上限截断的结果同样不是通过——命令真实退出码可能是 0，
+    // 但它给出的证据已经不完整，不能据此宣告验证通过。
+    const passed =
+      res.exitCode === 0 && !res.signal && !res.timedOut && !res.spawnError && !res.limitExceeded;
     results.push({
       name: command.name || command.command,
       code: res.code,
@@ -232,6 +237,9 @@ export async function verifyIn(config, taskId, options = {}) {
       ok: passed,
       durationMs: Date.now() - started,
       output: `${res.stdout}\n${res.stderr}`.trim().slice(0, 4000),
+      limitExceeded: Boolean(res.limitExceeded),
+      outputLimit: res.limitExceeded ? OUTPUT_LIMIT_CODE : null,
+      outputBytes: res.outputBytes || null,
     });
     if (!passed && command.blocking !== false) break;
   }
@@ -250,8 +258,10 @@ export async function verifyIn(config, taskId, options = {}) {
  * 一旦拼进命令行就会被 cmd 二次解释。这里改成「可执行文件 + 参数数组 + shell:false」，
  * .cmd / .bat 交给 win-launch 做参数桥接，桥接不成立就返回 126 明确失败，不静默退回 shell。
  */
-function runSpawn(command, cwd, timeoutMs = 300000) {
+function runSpawn(command, cwd, timeoutMs = 300000, outputLimits) {
   return new Promise((resolve) => {
+    // R43-A：一个子进程一份输出预算，stdout / stderr 共享合计额度
+    const budget = createOutputBudget(outputLimits);
     const target = resolveLauncher(command.command, (command.args || []).map((a) => String(a)));
     if (!target.ok) {
       resolve({
@@ -263,6 +273,8 @@ function runSpawn(command, cwd, timeoutMs = 300000) {
         spawnError: `[${target.code}] ${target.error}`,
         stdout: '',
         stderr: `[${target.code}] ${target.error}`,
+        limitExceeded: false,
+        outputBytes: { stdout: 0, stderr: 0, total: 0 },
       });
       return;
     }
@@ -272,31 +284,48 @@ function runSpawn(command, cwd, timeoutMs = 300000) {
       windowsHide: true,
       env: process.env,
     });
-    let stdout = '';
-    let stderr = '';
     let done = false;
+
+    /** 收口：先停写再取快照，保证「输出内容」与「超限状态」是同一次观测 */
+    const settle = () => {
+      done = true;
+      budget.stop();
+      return budget.snapshot();
+    };
+
     const timer = setTimeout(() => {
       if (done) return;
-      done = true;
+      const out = settle();
       child.kill();
       // R32：超时不是「退出码 124 的正常退出」，exitCode 必须为 null；
       // code 仍保留 124，供 verifications.statusOf 判成 TIMEOUT（不改变该语义）。
+      // R43-A：超时后不再向结果缓存写入——进程未必真死了，输出可能还在涌来。
       resolve({
         code: 124,
         exitCode: null,
         signal: null,
         timedOut: true,
         spawnError: null,
-        stdout,
-        stderr: `${stderr}\n[超时 ${timeoutMs}ms]`,
+        stdout: out.stdout,
+        stderr: `${out.stderr}\n[超时 ${timeoutMs}ms]`,
+        limitExceeded: out.limitExceeded,
+        outputBytes: out.bytes,
       });
     }, timeoutMs);
 
-    child.stdout?.on('data', (d) => (stdout += d.toString()));
-    child.stderr?.on('data', (d) => (stderr += d.toString()));
+    // R43-A：按字节计费，超限后不再拼接收到的 chunk；超限判定在 data 回调内同步完成，
+    // 不依赖 close / error / timeout 谁先到。
+    child.stdout?.on('data', (d) => {
+      if (done) return;
+      budget.push('stdout', d);
+    });
+    child.stderr?.on('data', (d) => {
+      if (done) return;
+      budget.push('stderr', d);
+    });
     child.on('error', (err) => {
       if (done) return;
-      done = true;
+      const out = settle();
       clearTimeout(timer);
       resolve({
         code: 127,
@@ -304,13 +333,15 @@ function runSpawn(command, cwd, timeoutMs = 300000) {
         signal: null,
         timedOut: false,
         spawnError: String(err?.message || err),
-        stdout,
+        stdout: out.stdout,
         stderr: String(err?.message || err),
+        limitExceeded: out.limitExceeded,
+        outputBytes: out.bytes,
       });
     });
     child.on('close', (code, signal) => {
       if (done) return;
-      done = true;
+      const out = settle();
       clearTimeout(timer);
       // R32：被信号终止时 code 为 null，绝不能补成 0——那会让上层把「被杀掉」当成成功。
       const exitCode = Number.isInteger(code) ? code : null;
@@ -320,8 +351,10 @@ function runSpawn(command, cwd, timeoutMs = 300000) {
         signal: signal || null,
         timedOut: false,
         spawnError: null,
-        stdout,
-        stderr,
+        stdout: out.stdout,
+        stderr: out.stderr,
+        limitExceeded: out.limitExceeded,
+        outputBytes: out.bytes,
       });
     });
   });
