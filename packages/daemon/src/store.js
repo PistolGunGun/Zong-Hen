@@ -173,6 +173,9 @@ export const STORE_STATE = Object.freeze({
   READY: 'ready',
   DEGRADED_READ_FAILED: 'degraded_read_failed',
   DEGRADED_INVALID_DATA: 'degraded_invalid_data',
+  // R37-25-02：写入失败导致的降级。与读取降级分开，因为排查方向完全不同：
+  // 读取降级是「磁盘上有什么不知道」，写入降级是「磁盘与内存现在是否一致不知道」。
+  DEGRADED_WRITE_FAILED: 'degraded_write_failed',
 });
 
 /** 记录级异常类型：区分「连 JSON 都不成立」和「JSON 成立但记录结构非法」 */
@@ -576,6 +579,8 @@ export class StoreUnavailableError extends Error {
     this.line = detail.line ?? null;
     this.byteOffset = detail.byteOffset ?? null;
     this.errors = Array.isArray(detail.errors) ? detail.errors : [];
+    // R37-25-02：写入失败明细单独挂，调用方不必解析 message 才能拿到错误码
+    this.writeFailure = detail.writeFailure || null;
   }
 }
 
@@ -586,6 +591,8 @@ export class Store {
     this.changesFile = path.join(dataDir, 'changes.jsonl');
     this.byFingerprint = new Map();
     this.changes = new Map();
+    // R37-25-02：写入失败状态只存在于本进程生命周期内；重建 Store 时由 _replay() 以磁盘为准重置
+    this.writeFailure = null;
     fs.mkdirSync(dataDir, { recursive: true });
     this._replay();
   }
@@ -849,6 +856,24 @@ export class Store {
   _raiseIfDegraded(operation) {
     const state = this.readState || {};
     if (!state.degraded) return;
+    // R37-25-02：写入失败优先报 —— 磁盘与内存的关系未知，比「读不到」更需要立即停手，
+    // 若落到下面的读取分支会报成 degraded_read_failed，误导排查方向。
+    if (state.storeState === STORE_STATE.DEGRADED_WRITE_FAILED || this.writeFailure) {
+      const failure = this.writeFailure || state.writeFailure || {};
+      const file = failure.file || '';
+      const code = failure.errorCode ? `[${failure.errorCode}]` : '';
+      const reason = failure.operation === 'serialize' ? '记录序列化失败' : '数据文件写入失败';
+      throw new StoreUnavailableError(
+        `Store 不可用（状态 ${STORE_STATE.DEGRADED_WRITE_FAILED}）：${file}${code} ${reason}` +
+          `${failure.errorSummary ? `：${failure.errorSummary}` : ''}；拒绝执行 ${operation}`,
+        {
+          readState: state.findings || STORE_READ_STATE.READABLE,
+          storeState: STORE_STATE.DEGRADED_WRITE_FAILED,
+          file,
+          writeFailure: { ...failure },
+        },
+      );
+    }
     const untrusted = ['findings', 'changes'].filter((key) => UNTRUSTED_READ_STATES.has(state[key]));
     const storeState = state.storeState || STORE_STATE.DEGRADED_READ_FAILED;
     const detail = untrusted.map((key) => `${key}=${state[key]}`).join(', ');
@@ -890,6 +915,12 @@ export class Store {
       storeState: state.storeState || STORE_STATE.READY,
       // 写入/序号是否可用：等价于 !degraded，显式给出来省得调用方自己取反算错
       writable: !state.degraded,
+      // R37-25-02：写入失败明细 —— file 只给 basename，errorSummary 已脱敏，不含绝对路径
+      writeFailure: this.writeFailure
+        ? { ...this.writeFailure }
+        : state.writeFailure
+          ? { ...state.writeFailure }
+          : null,
       // 逐文件诊断：file / state / errorCode / errorMessage / line / byteOffset / errorCount
       files: {
         findings: { ...(state.files && state.files.findings) },
@@ -900,16 +931,79 @@ export class Store {
     };
   }
 
+  /**
+   * 进入写入失败（降级）状态（R37-25-02）。
+   *
+   * 为什么必须锁定整个 Store，而不是只让这一次调用失败：
+   * appendFileSync 抛错时，进程内无法判断它到底写了没有 —— 可能一个字节都没落盘，
+   * 也可能已经写进去才报错（EIO、磁盘配额、杀软拦截都可能这样）。既然结果不确定，
+   * 就不能继续拿内存索引回答查询：内存里可能多出磁盘没有的记录，也可能少了磁盘已有的记录。
+   * 因此这里一次性做四件事：
+   * - 记录失败文件（basename）、失败环节、原始错误码与脱敏摘要，供 readDiagnostics 定位；
+   * - 把 readState 标记为 degraded 且 storeState=DEGRADED_WRITE_FAILED，让所有读写入口失败关闭；
+   * - 不碰内存索引（由各写入方法保证：先写盘成功，才 set Map）；
+   * - 只保留 readDiagnostics() 可用，它不读索引，只报状态。
+   * 恢复只有一条路：重新构造 Store，由 _replay() 以磁盘为准重建索引（R37-25-04）。
+   */
+  _enterWriteFailure(file, err, operation) {
+    const serializeFailed = operation === 'serialize';
+    // 序列化失败与磁盘追加失败必须分开：前者一个字节都没写，后者可能已经写进去了
+    const errorCode = serializeFailed ? 'SERIALIZE_FAILED' : String((err && err.code) || 'UNKNOWN');
+    const errorSummary =
+      sanitizeErrorMessage((err && err.message) || err) || (serializeFailed ? '记录序列化失败' : '数据文件写入失败');
+    const failure = {
+      file: path.basename(String(file || '')),
+      operation: serializeFailed ? 'serialize' : 'append',
+      errorCode,
+      errorSummary,
+    };
+    this.writeFailure = failure;
+    const state = this.readState || {};
+    state.degraded = true;
+    state.storeState = STORE_STATE.DEGRADED_WRITE_FAILED;
+    state.writeFailure = { ...failure };
+    this.readState = state;
+    return new StoreUnavailableError(
+      `Store 不可用（状态 ${STORE_STATE.DEGRADED_WRITE_FAILED}）：${failure.file} ` +
+        `${serializeFailed ? '记录序列化失败' : '写入失败'}[${errorCode}] ${errorSummary}；` +
+        '已停止提供读写，需重新初始化 Store',
+      {
+        readState: state.findings || STORE_READ_STATE.READABLE,
+        storeState: STORE_STATE.DEGRADED_WRITE_FAILED,
+        file: failure.file,
+        writeFailure: failure,
+      },
+    );
+  }
+
+  /**
+   * 唯一的磁盘追加出口（R37-25-01）。
+   * 成功返回之前不许动内存索引：调用方必须先把记录写进磁盘，拿到正常返回后才有资格 set Map。
+   * 失败一律抛出并锁定 Store，绝不用「吞掉异常 + 返回成功」把写入失败伪装成写成功。
+   */
   _append(file, obj) {
-    fs.appendFileSync(file, JSON.stringify(obj) + '\n', 'utf8');
+    // 已降级的 Store 不再接受任何写入：继续追加只会加深磁盘与内存的分歧
+    this._assertReady('write');
+    let payload;
+    try {
+      payload = JSON.stringify(obj) + '\n';
+    } catch (err) {
+      throw this._enterWriteFailure(file, err, 'serialize');
+    }
+    try {
+      fs.appendFileSync(file, payload, 'utf8');
+    } catch (err) {
+      throw this._enterWriteFailure(file, err, 'append');
+    }
   }
 
   recordChange(change) {
     // R33-NEW-1：数据不可信时写盘 = 往不确定的历史上追加，先失败关闭
     this._assertReady('recordChange');
     const record = { ...change, id: change.id || makeId('c'), ts: Date.now() };
-    this.changes.set(record.id, record);
+    // R37-25-01：先写盘再提交内存 —— 顺序反了会出现「内存里有、磁盘上没有」的幽灵记录
     this._append(this.changesFile, record);
+    this.changes.set(record.id, record);
     return record;
   }
 
@@ -925,8 +1019,8 @@ export class Store {
     if (!id || !patch || typeof patch !== 'object') return null;
     const current = this.changes.get(id) || {};
     const next = { ...current, ...patch, id, ts: Number(patch.ts) || Date.now() };
-    this.changes.set(id, next);
     this._append(this.changesFile, next);
+    this.changes.set(id, next);
     return next;
   }
 
@@ -1015,8 +1109,8 @@ export class Store {
             statusHistory: [...(existing.statusHistory || []), { status: FINDING_STATUS.OPEN, ts: Date.now(), by: 'regression' }],
             ts: Date.now(),
           };
-          this.byFingerprint.set(fp, next);
           this._append(this.findingsFile, next);
+          this.byFingerprint.set(fp, next);
           reopened.push(next);
           continue;
         }
@@ -1035,12 +1129,12 @@ export class Store {
               : [...(existing.statusHistory || []), { status: nextStatus, ts: Date.now(), by: 'reappeared' }],
           ts: Date.now(),
         };
-        this.byFingerprint.set(fp, next);
         this._append(this.findingsFile, next);
+        this.byFingerprint.set(fp, next);
         updated.push(next);
       } else {
-        this.byFingerprint.set(fp, finding);
         this._append(this.findingsFile, finding);
+        this.byFingerprint.set(fp, finding);
         created.push(finding);
       }
     }
@@ -1114,8 +1208,8 @@ export class Store {
           lastSeenAt: now,
           ts: now,
         };
-        this.byFingerprint.set(fp, next);
         this._append(this.findingsFile, next);
+        this.byFingerprint.set(fp, next);
         return next;
       }
     }
@@ -1140,8 +1234,8 @@ export class Store {
           repairHistory: [...history, { ts: now, by: extra.by || 'auto', reason: extra.reason || '' }],
           ts: now,
         };
-        this.byFingerprint.set(fp, next);
         this._append(this.findingsFile, next);
+        this.byFingerprint.set(fp, next);
         return next;
       }
     }
