@@ -25,6 +25,7 @@ import { verifyIn } from '../src/worktree.js';
 import { runStatic } from '../src/checkers.js';
 import { VERIFY_STATUS, statusOf } from '../src/verifications.js';
 import {
+  OUTPUT_CACHE_PAGE_BYTES,
   OUTPUT_LIMIT_CODE,
   OUTPUT_LIMIT_DEFAULTS,
   UTF8_MAX_PENDING,
@@ -989,6 +990,15 @@ function assertBudgetInvariants(snap, limits, label = '') {
     assert.equal(snap.limitCode, null);
     assert.equal(snap.limitExceededStream, null);
   }
+  // F4：缓存结构不变量。每流长期持有的 Buffer 对象数恒为 0 或 1，容量封顶在预算内。
+  assert.ok(snap.cache, `${label} 缺少 cache 统计`);
+  assert.ok(snap.cache.objects.stdout <= 1, `${label} stdout 缓存对象数超过 1`);
+  assert.ok(snap.cache.objects.stderr <= 1, `${label} stderr 缓存对象数超过 1`);
+  assert.ok(snap.cache.capacity.stdout <= limits.stdoutBytes, `${label} stdout 缓存容量超限`);
+  assert.ok(snap.cache.capacity.stderr <= limits.stderrBytes, `${label} stderr 缓存容量超限`);
+  assert.equal(snap.cache.bytes.stdout, snap.bytes.stdout);
+  assert.equal(snap.cache.bytes.stderr, snap.bytes.stderr);
+  assert.equal(snap.cache.bytes.total, snap.bytes.total);
   return snap;
 }
 
@@ -1596,4 +1606,539 @@ test('F3-19 positiveInt 对 Symbol 等不可转换值回退默认值，默认预
   assert.equal(OUTPUT_LIMIT_DEFAULTS.stdoutBytes, 4 * 1024 * 1024);
   assert.equal(OUTPUT_LIMIT_DEFAULTS.stderrBytes, 4 * 1024 * 1024);
   assert.equal(OUTPUT_LIMIT_DEFAULTS.totalBytes, 6 * 1024 * 1024);
+});
+
+// ---------------------------------------------------------------------------
+// F4：缓存结构有界化。核心验收：即使子进程每次只输出 1 字节，缓存对象数量也
+// 必须严格有界，且不突破既有 stdout/stderr/合计三重字节预算。
+// ---------------------------------------------------------------------------
+
+/** 单流长期持有的缓存 Buffer 对象数量上限（结构决定值，不是经验值） */
+const F4_MAX_OBJECTS_PER_STREAM = 1;
+
+/** 小预算场景：页大小远大于预算，便于用几百次 push 覆盖整条预算链路 */
+const F4_SMALL_LIMITS = Object.freeze({ stdoutBytes: 128, stderrBytes: 128, totalBytes: 192 });
+
+/** 反复 push 同一段字节，返回最后一次的返回值 */
+function f4PushRepeated(budget, stream, bytes, times) {
+  let last = true;
+  for (let i = 0; i < times; i += 1) {
+    last = budget.push(stream, bytes);
+  }
+  return last;
+}
+
+/** 断言缓存结构的硬不变量：对象数有界、容量不越预算、缓存字节与 kept 一致 */
+function f4AssertCacheBounds(snap, limits, label) {
+  const { cache } = snap;
+  assert.ok(cache, `${label} 缺少 cache 统计`);
+  assert.ok(cache.objects.stdout <= F4_MAX_OBJECTS_PER_STREAM, `${label} stdout 缓存对象数越界`);
+  assert.ok(cache.objects.stderr <= F4_MAX_OBJECTS_PER_STREAM, `${label} stderr 缓存对象数越界`);
+  assert.ok(cache.capacity.stdout <= limits.stdoutBytes, `${label} stdout 缓存容量超过单流预算`);
+  assert.ok(cache.capacity.stderr <= limits.stderrBytes, `${label} stderr 缓存容量超过单流预算`);
+  assert.ok(
+    cache.capacity.total <= Math.min(limits.stdoutBytes, limits.totalBytes) + Math.min(limits.stderrBytes, limits.totalBytes),
+    `${label} 两条流缓存容量超过各自硬上限之和`,
+  );
+  assert.ok(cache.bytes.total <= limits.totalBytes, `${label} 缓存字节之和超过合计预算`);
+  assert.equal(cache.bytes.stdout, snap.bytes.stdout, `${label} 缓存字节与 kept.stdout 不一致`);
+  assert.equal(cache.bytes.stderr, snap.bytes.stderr, `${label} 缓存字节与 kept.stderr 不一致`);
+  assert.equal(cache.bytes.total, snap.bytes.total, `${label} 缓存字节与 kept.total 不一致`);
+  assert.ok(cache.allocations.stdout >= cache.objects.stdout, `${label} stdout 分配次数少于对象数`);
+  assert.ok(cache.allocations.stderr >= cache.objects.stderr, `${label} stderr 分配次数少于对象数`);
+}
+
+test('F4-01 每次 1 字节写满 stdout 预算：缓存对象恒为 1 个，第 129 字节才超限', () => {
+  const limits = F4_SMALL_LIMITS;
+  const b = createOutputBudget(limits);
+  const one = Buffer.from([0x41]);
+  for (let i = 0; i < limits.stdoutBytes; i += 1) {
+    assert.equal(b.push('stdout', one), true, `第 ${i + 1} 次写入应成功`);
+    const snap = b.snapshot();
+    f4AssertCacheBounds(snap, limits, `F4-01-${i}`);
+    assert.equal(snap.cache.objects.stdout, 1);
+    assert.equal(snap.cache.objects.stderr, 0);
+  }
+  const full = b.snapshot();
+  f4AssertCacheBounds(full, limits, 'F4-01-full');
+  assert.equal(full.bytes.stdout, limits.stdoutBytes);
+  assert.equal(full.limitExceeded, false);
+
+  assert.equal(b.push('stdout', one), false);
+  const over = b.snapshot();
+  f4AssertCacheBounds(over, limits, 'F4-01-over');
+  assert.equal(over.limitExceeded, true);
+  assert.equal(over.limitExceededStream, 'stdout');
+  assert.equal(over.cache.objects.stdout, 1);
+  assert.equal(over.cache.capacity.stdout, full.cache.capacity.stdout);
+  assert.equal(over.cache.bytes.stdout, limits.stdoutBytes);
+  assert.equal(over.stdout, 'A'.repeat(limits.stdoutBytes));
+});
+
+test('F4-02 每次 1 字节写满 stderr 预算：合计预算同步耗尽且对象有界', () => {
+  const limits = { stdoutBytes: 128, stderrBytes: 128, totalBytes: 128 };
+  const b = createOutputBudget(limits);
+  const one = Buffer.from([0x42]);
+  for (let i = 0; i < limits.stderrBytes; i += 1) {
+    assert.equal(b.push('stderr', one), true, `第 ${i + 1} 次写入应成功`);
+  }
+  const full = b.snapshot();
+  f4AssertCacheBounds(full, limits, 'F4-02-full');
+  assert.equal(full.bytes.stderr, limits.stderrBytes);
+  assert.equal(full.occupied.total, limits.totalBytes);
+  assert.equal(full.limitExceeded, false);
+
+  assert.equal(b.push('stderr', one), false);
+  const over = b.snapshot();
+  f4AssertCacheBounds(over, limits, 'F4-02-over');
+  assert.equal(over.limitExceeded, true);
+  assert.equal(over.limitExceededStream, 'stderr');
+  assert.equal(over.cache.objects.stderr, 1);
+  assert.equal(over.cache.objects.stdout, 0);
+});
+
+test('F4-03 每次 2 字节持续写入：对象数不变，边界精确', () => {
+  const limits = { stdoutBytes: 128, stderrBytes: 128, totalBytes: 200 };
+  const b = createOutputBudget(limits);
+  const two = Buffer.from([0x41, 0x42]);
+  assert.equal(f4PushRepeated(b, 'stdout', two, 64), true);
+  const full = b.snapshot();
+  f4AssertCacheBounds(full, limits, 'F4-03-full');
+  assert.equal(full.bytes.stdout, 128);
+  assert.equal(full.stdout, 'AB'.repeat(64));
+  assert.equal(full.limitExceeded, false);
+  assert.equal(b.push('stdout', two), false);
+  const over = b.snapshot();
+  f4AssertCacheBounds(over, limits, 'F4-03-over');
+  assert.equal(over.limitExceeded, true);
+  assert.equal(over.cache.objects.stdout, 1);
+  assert.equal(over.bytes.stdout, 128);
+});
+
+test('F4-04 每次 3 字节持续写入：容量封顶在预算内', () => {
+  const limits = { stdoutBytes: 126, stderrBytes: 126, totalBytes: 200 };
+  const b = createOutputBudget(limits);
+  const three = Buffer.from([0x41, 0x42, 0x43]);
+  assert.equal(f4PushRepeated(b, 'stdout', three, 42), true);
+  const full = b.snapshot();
+  f4AssertCacheBounds(full, limits, 'F4-04-full');
+  assert.equal(full.bytes.stdout, 126);
+  assert.ok(full.cache.capacity.stdout <= 126);
+  assert.equal(full.limitExceeded, false);
+  assert.equal(b.push('stdout', three), false);
+  const over = b.snapshot();
+  f4AssertCacheBounds(over, limits, 'F4-04-over');
+  assert.equal(over.cache.capacity.stdout, full.cache.capacity.stdout);
+  assert.equal(over.limitExceeded, true);
+});
+
+test('F4-05 每次 4 字节持续写入：缓存结构不随片段数量增长', () => {
+  const limits = { stdoutBytes: 128, stderrBytes: 128, totalBytes: 200 };
+  const b = createOutputBudget(limits);
+  const four = Buffer.from([0x41, 0x42, 0x43, 0x44]);
+  assert.equal(f4PushRepeated(b, 'stdout', four, 32), true);
+  const full = b.snapshot();
+  f4AssertCacheBounds(full, limits, 'F4-05-full');
+  assert.equal(full.bytes.stdout, 128);
+  assert.equal(full.stdout, 'ABCD'.repeat(32));
+  assert.equal(full.cache.allocations.stdout, 1);
+  assert.equal(b.push('stdout', four), false);
+  assert.equal(b.snapshot().cache.objects.stdout, 1);
+});
+
+test('F4-06 大量 1 字节片段（含超限后继续输入）后仍只有 1 个缓存对象', () => {
+  const limits = { stdoutBytes: 512, stderrBytes: 512, totalBytes: 600 };
+  const b = createOutputBudget(limits);
+  const one = Buffer.from([0x7a]);
+  for (let i = 0; i < 2000; i += 1) {
+    b.push('stdout', one);
+  }
+  const snap = b.snapshot();
+  f4AssertCacheBounds(snap, limits, 'F4-06');
+  assert.equal(snap.cache.objects.stdout, 1);
+  assert.equal(snap.cache.allocations.stdout, 1);
+  assert.equal(snap.bytes.stdout, 512);
+  assert.equal(snap.raw.stdout, 2000);
+  assert.equal(snap.limitExceeded, true);
+});
+
+test('F4-07 达到预算后继续 push：缓存对象与容量都不再增长', () => {
+  const limits = F4_SMALL_LIMITS;
+  const b = createOutputBudget(limits);
+  const one = Buffer.from([0x41]);
+  for (let i = 0; i < limits.stdoutBytes; i += 1) {
+    b.push('stdout', one);
+  }
+  const before = b.snapshot();
+  f4PushRepeated(b, 'stdout', one, 100);
+  const after = b.snapshot();
+  assert.deepEqual(after.cache, before.cache);
+  assert.deepEqual(after.bytes, before.bytes);
+  assert.equal(after.raw.stdout, before.raw.stdout + 100);
+});
+
+test('F4-08 两条流交替写极小片段：各自只有 1 个缓存对象且合计不越界', () => {
+  const limits = { stdoutBytes: 100, stderrBytes: 100, totalBytes: 150 };
+  const b = createOutputBudget(limits);
+  const one = Buffer.from([0x41]);
+  for (let i = 0; i < 60; i += 1) {
+    b.push('stdout', one);
+    b.push('stderr', one);
+  }
+  const half = b.snapshot();
+  f4AssertCacheBounds(half, limits, 'F4-08-half');
+  assert.equal(half.bytes.stdout, 60);
+  assert.equal(half.bytes.stderr, 60);
+  assert.equal(half.cache.objects.stdout, 1);
+  assert.equal(half.cache.objects.stderr, 1);
+  assert.equal(half.limitExceeded, false);
+
+  for (let i = 0; i < 60; i += 1) {
+    b.push('stdout', one);
+    b.push('stderr', one);
+  }
+  const over = b.snapshot();
+  f4AssertCacheBounds(over, limits, 'F4-08-over');
+  assert.equal(over.limitExceeded, true);
+  assert.ok(over.occupied.total <= limits.totalBytes);
+  assert.equal(over.cache.objects.stdout, 1);
+  assert.equal(over.cache.objects.stderr, 1);
+});
+
+test('F4-09 默认预算下 stdout 缓存容量按页分配且不超过单流预算', () => {
+  const b = createOutputBudget();
+  const snap0 = b.snapshot();
+  assert.equal(snap0.cache.objects.stdout, 0);
+  assert.equal(snap0.cache.capacity.stdout, 0);
+  assert.equal(b.push('stdout', Buffer.alloc(100, 0x41)), true);
+  const snap = b.snapshot();
+  assert.equal(snap.cache.objects.stdout, 1);
+  assert.equal(snap.cache.capacity.stdout, OUTPUT_CACHE_PAGE_BYTES);
+  assert.ok(snap.cache.capacity.stdout <= OUTPUT_LIMIT_DEFAULTS.stdoutBytes);
+  assert.equal(snap.cache.bytes.stdout, 100);
+});
+
+test('F4-10 默认预算下 stderr 缓存容量按页分配且不超过单流预算', () => {
+  const b = createOutputBudget();
+  assert.equal(b.push('stderr', Buffer.alloc(1, 0x42)), true);
+  const snap = b.snapshot();
+  assert.equal(snap.cache.objects.stderr, 1);
+  assert.equal(snap.cache.capacity.stderr, OUTPUT_CACHE_PAGE_BYTES);
+  assert.ok(snap.cache.capacity.stderr <= OUTPUT_LIMIT_DEFAULTS.stderrBytes);
+  assert.equal(snap.cache.objects.stdout, 0);
+  assert.equal(snap.cache.capacity.stdout, 0);
+});
+
+test('F4-11 两流缓存容量各有硬上限，缓存字节之和不超过合计预算', () => {
+  const limits = { stdoutBytes: 256, stderrBytes: 256, totalBytes: 384 };
+  const b = createOutputBudget(limits);
+  assert.equal(b.push('stdout', Buffer.alloc(200, 0x41)), true);
+  assert.equal(b.push('stderr', Buffer.alloc(150, 0x42)), true);
+  const snap = b.snapshot();
+  f4AssertCacheBounds(snap, limits, 'F4-11');
+  assert.equal(snap.bytes.total, 350);
+  assert.ok(snap.bytes.total <= limits.totalBytes);
+  assert.ok(snap.cache.capacity.stdout <= 256);
+  assert.ok(snap.cache.capacity.stderr <= 256);
+});
+
+test('F4-12 缓存对象数量存在明确最大值：每流 0 或 1 个', () => {
+  const limits = { stdoutBytes: 64, stderrBytes: 64, totalBytes: 96 };
+  const b = createOutputBudget(limits);
+  const empty = b.snapshot();
+  assert.equal(empty.cache.objects.stdout, 0);
+  assert.equal(empty.cache.objects.stderr, 0);
+  b.push('stdout', Buffer.from([0x41]));
+  assert.equal(b.snapshot().cache.objects.stdout, 1);
+  b.push('stderr', Buffer.from([0x42]));
+  const both = b.snapshot();
+  assert.equal(both.cache.objects.stdout, 1);
+  assert.equal(both.cache.objects.stderr, 1);
+  assert.equal(both.cache.objects.stdout + both.cache.objects.stderr, 2);
+  assert.equal(F4_MAX_OBJECTS_PER_STREAM, 1);
+});
+
+test('F4-13 大量小 Buffer 不产生长期保留的独立 Buffer 对象', () => {
+  const limits = { stdoutBytes: 64, stderrBytes: 64, totalBytes: 64 };
+  const b = createOutputBudget(limits);
+  for (let i = 0; i < 200; i += 1) {
+    b.push('stdout', Buffer.from([0x41]));
+  }
+  const snap = b.snapshot();
+  f4AssertCacheBounds(snap, limits, 'F4-13');
+  assert.equal(snap.cache.allocations.stdout, 1);
+  assert.equal(snap.cache.objects.stdout, 1);
+  assert.equal(snap.cache.capacity.stdout, 64);
+});
+
+test('F4-14 snapshot 反复调用不产生额外缓存，也不改变结构统计', () => {
+  const limits = F4_SMALL_LIMITS;
+  const b = createOutputBudget(limits);
+  assert.equal(b.push('stdout', Buffer.from('hello', 'utf8')), true);
+  const first = b.snapshot();
+  const second = b.snapshot();
+  assert.deepEqual(second.cache, first.cache);
+  assert.deepEqual(second.bytes, first.bytes);
+  assert.deepEqual(second.occupied, first.occupied);
+  assert.equal(second.stdout, first.stdout);
+  assert.equal(b.push('stdout', Buffer.from('!', 'utf8')), true);
+  const third = b.snapshot();
+  assert.equal(third.stdout, 'hello!');
+  assert.equal(third.cache.objects.stdout, 1);
+  assert.equal(third.cache.bytes.stdout, 6);
+});
+
+test('F4-15 snapshot 返回内容与输入字节完全一致', () => {
+  const limits = { stdoutBytes: 64, stderrBytes: 64, totalBytes: 96 };
+  const b = createOutputBudget(limits);
+  assert.equal(b.push('stdout', Buffer.from('abc', 'utf8')), true);
+  assert.equal(b.push('stdout', Buffer.from('中文', 'utf8')), true);
+  assert.equal(b.push('stderr', Buffer.from('err', 'utf8')), true);
+  const snap = b.snapshot();
+  assert.equal(snap.stdout, 'abc中文');
+  assert.equal(snap.stderr, 'err');
+  assert.equal(snap.bytes.stdout, Buffer.byteLength('abc中文', 'utf8'));
+  assert.equal(snap.cache.bytes.stdout, snap.bytes.stdout);
+});
+
+test('F4-16 1 字节分片输入中文：不产生 U+FFFD，缓存只有 1 个对象', () => {
+  const limits = { stdoutBytes: 64, stderrBytes: 64, totalBytes: 96 };
+  const b = createOutputBudget(limits);
+  const bytes = [...Buffer.from('中文', 'utf8')];
+  for (let i = 0; i < bytes.length; i += 1) {
+    assert.equal(b.push('stdout', Buffer.from([bytes[i]])), true);
+    f4AssertCacheBounds(b.snapshot(), limits, `F4-16-${i}`);
+  }
+  const snap = b.snapshot();
+  assert.equal(snap.stdout, '中文');
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.bytes.stdout, 6);
+  assert.equal(snap.cache.objects.stdout, 1);
+  assert.equal(snap.cache.bytes.stdout, 6);
+});
+
+test('F4-17 1 字节分片输入四字节 emoji：跨 Buffer 拼接正确', () => {
+  const limits = { stdoutBytes: 64, stderrBytes: 64, totalBytes: 96 };
+  const b = createOutputBudget(limits);
+  const bytes = [...Buffer.from('😀', 'utf8')];
+  assert.equal(bytes.length, 4);
+  for (let i = 0; i < bytes.length; i += 1) {
+    assert.equal(b.push('stdout', Buffer.from([bytes[i]])), true);
+    const snap = b.snapshot();
+    assert.ok(snap.pending.stdout <= UTF8_MAX_PENDING);
+    assert.ok(snap.cache.objects.stdout <= F4_MAX_OBJECTS_PER_STREAM);
+  }
+  const snap = b.snapshot();
+  assert.equal(snap.stdout, '😀');
+  assert.equal(snap.bytes.stdout, 4);
+  assert.equal(snap.limitExceeded, false);
+});
+
+test('F4-18 中文与 ASCII 混合分片：逐字节输入后内容一致', () => {
+  const limits = { stdoutBytes: 128, stderrBytes: 64, totalBytes: 160 };
+  const b = createOutputBudget(limits);
+  const text = 'a中b😀c';
+  const bytes = [...Buffer.from(text, 'utf8')];
+  for (let i = 0; i < bytes.length; i += 1) {
+    assert.equal(b.push('stdout', Buffer.from([bytes[i]])), true);
+  }
+  const snap = b.snapshot();
+  assert.equal(snap.stdout, text);
+  assert.equal(snap.bytes.stdout, Buffer.byteLength(text, 'utf8'));
+  assert.equal(snap.cache.objects.stdout, 1);
+});
+
+test('F4-19 多个 UTF-8 字符连续分片：缓存块数不随分片数增长', () => {
+  const limits = { stdoutBytes: 96, stderrBytes: 64, totalBytes: 128 };
+  const b = createOutputBudget(limits);
+  const text = '中文测试';
+  const bytes = [...Buffer.from(text, 'utf8')];
+  for (let i = 0; i < bytes.length; i += 1) {
+    b.push('stdout', Buffer.from([bytes[i]]));
+  }
+  const snap = b.snapshot();
+  assert.equal(snap.stdout, text);
+  assert.equal(snap.cache.objects.stdout, 1);
+  assert.equal(snap.cache.allocations.stdout, 1);
+  assert.equal(snap.bytes.stdout, 12);
+});
+
+test('F4-20 恰好达到预算边界：不超限，再加 1 字节才超限', () => {
+  const limits = { stdoutBytes: 12, stderrBytes: 12, totalBytes: 24 };
+  const b = createOutputBudget(limits);
+  assert.equal(b.push('stdout', Buffer.alloc(12, 0x41)), true);
+  const exact = b.snapshot();
+  f4AssertCacheBounds(exact, limits, 'F4-20-exact');
+  assert.equal(exact.bytes.stdout, 12);
+  assert.equal(exact.limitExceeded, false);
+  assert.equal(b.push('stdout', Buffer.from([0x41])), false);
+  const over = b.snapshot();
+  f4AssertCacheBounds(over, limits, 'F4-20-over');
+  assert.equal(over.bytes.stdout, 12);
+  assert.equal(over.limitExceeded, true);
+  assert.equal(over.cache.capacity.stdout, exact.cache.capacity.stdout);
+});
+
+test('F4-21 剩余预算放不下完整字符：整字符拒绝并立即超限', () => {
+  const limits = { stdoutBytes: 10, stderrBytes: 10, totalBytes: 20 };
+  const b = createOutputBudget(limits);
+  assert.equal(b.push('stdout', Buffer.from('abcdefgh', 'utf8')), true);
+  assert.equal(b.push('stdout', Buffer.from('中', 'utf8')), false);
+  const snap = b.snapshot();
+  f4AssertCacheBounds(snap, limits, 'F4-21');
+  assert.equal(snap.limitExceeded, true);
+  assert.equal(snap.bytes.stdout, 8);
+  assert.equal(snap.stdout, 'abcdefgh');
+  assert.equal(snap.occupied.stdout, 10);
+});
+
+test('F4-22 pending 跨多个 Buffer 后补齐：缓存仍只有 1 个对象', () => {
+  const limits = { stdoutBytes: 32, stderrBytes: 32, totalBytes: 48 };
+  const b = createOutputBudget(limits);
+  assert.equal(b.push('stdout', Buffer.from([0xe4, 0xb8])), true);
+  let snap = b.snapshot();
+  assert.equal(snap.pending.stdout, 2);
+  assert.equal(snap.cache.bytes.stdout, 0);
+  assert.equal(b.push('stdout', Buffer.from([0xad])), true);
+  snap = b.snapshot();
+  assert.equal(snap.stdout, '中');
+  assert.equal(snap.pending.stdout, 0);
+  assert.equal(snap.bytes.stdout, 3);
+  assert.equal(snap.cache.objects.stdout, 1);
+});
+
+test('F4-23 stop 清理 pending 后不退还预算，缓存结构不变', () => {
+  const limits = { stdoutBytes: 16, stderrBytes: 16, totalBytes: 24 };
+  const b = createOutputBudget(limits);
+  assert.equal(b.push('stdout', Buffer.from([0xe4, 0xb8])), true);
+  const before = b.snapshot();
+  assert.equal(before.pending.stdout, 2);
+  assert.equal(before.occupied.stdout, 2);
+  b.stop();
+  const after = b.snapshot();
+  assert.equal(after.pending.stdout, 0);
+  assert.equal(after.occupied.stdout, 2);
+  assert.deepEqual(after.cache, before.cache);
+  assert.equal(b.push('stdout', Buffer.from([0x41])), false);
+  assert.deepEqual(b.snapshot().cache, before.cache);
+});
+
+test('F4-24 超限后继续输入：缓存对象数量与容量都不再增长', () => {
+  const limits = { stdoutBytes: 16, stderrBytes: 16, totalBytes: 24 };
+  const b = createOutputBudget(limits);
+  for (let i = 0; i < 16; i += 1) {
+    b.push('stdout', Buffer.from([0x41]));
+  }
+  assert.equal(b.push('stdout', Buffer.from([0x41])), false);
+  const over = b.snapshot();
+  assert.equal(over.limitExceeded, true);
+  for (let i = 0; i < 50; i += 1) {
+    b.push('stdout', Buffer.alloc(1024, 0x41));
+    b.push('stderr', Buffer.alloc(1024, 0x42));
+  }
+  const after = b.snapshot();
+  assert.deepEqual(after.cache, over.cache);
+  assert.equal(after.raw.stdout, 16 + 1 + 50 * 1024);
+  assert.equal(after.raw.stderr, 50 * 1024);
+});
+
+test('F4-25 自定义小预算：结构按该预算封顶，快照回显配置', () => {
+  const limits = { stdoutBytes: 16, stderrBytes: 16, totalBytes: 24 };
+  const b = createOutputBudget(limits);
+  assert.deepEqual(b.snapshot().limits, limits);
+  assert.equal(b.push('stdout', Buffer.alloc(16, 0x41)), true);
+  assert.equal(b.push('stderr', Buffer.alloc(8, 0x42)), true);
+  const snap = b.snapshot();
+  f4AssertCacheBounds(snap, limits, 'F4-25');
+  assert.equal(snap.occupied.total, 24);
+  assert.ok(snap.cache.capacity.stdout <= 16);
+  assert.ok(snap.cache.capacity.stderr <= 16);
+  assert.equal(b.push('stderr', Buffer.from([0x42])), false);
+});
+
+test('F4-26 stdout 与 stderr 预算互相独立：一条超限不影响另一条容量', () => {
+  const limits = { stdoutBytes: 8, stderrBytes: 16, totalBytes: 32 };
+  const b = createOutputBudget(limits);
+  assert.equal(b.push('stdout', Buffer.alloc(8, 0x41)), true);
+  assert.equal(b.push('stdout', Buffer.from([0x41])), false);
+  const afterStdout = b.snapshot();
+  assert.equal(afterStdout.limitExceeded, true);
+  assert.equal(afterStdout.limitExceededStream, 'stdout');
+  assert.equal(afterStdout.cache.objects.stdout, 1);
+  assert.equal(afterStdout.cache.objects.stderr, 0);
+  assert.equal(afterStdout.cache.capacity.stderr, 0);
+});
+
+test('F4-27 合计预算先耗尽：以合计额为准触发超限并保留完整字符边界', () => {
+  const limits = { stdoutBytes: 100, stderrBytes: 100, totalBytes: 60 };
+  const b = createOutputBudget(limits);
+  assert.equal(b.push('stdout', Buffer.alloc(40, 0x41)), true);
+  let snap = b.snapshot();
+  assert.equal(snap.occupied.total, 40);
+  assert.equal(b.push('stderr', Buffer.alloc(30, 0x42)), false);
+  snap = b.snapshot();
+  f4AssertCacheBounds(snap, limits, 'F4-27');
+  assert.equal(snap.limitExceeded, true);
+  assert.equal(snap.limitExceededStream, 'stderr');
+  assert.equal(snap.occupied.total, 60);
+  assert.equal(snap.bytes.stderr, 20);
+  assert.equal(snap.cache.objects.stderr, 1);
+});
+
+test('F4-28 超限状态保持稳定：重复快照与 stop 都不撤销超限', () => {
+  const limits = { stdoutBytes: 8, stderrBytes: 8, totalBytes: 8 };
+  const b = createOutputBudget(limits);
+  assert.equal(b.push('stdout', Buffer.alloc(8, 0x41)), true);
+  assert.equal(b.push('stdout', Buffer.alloc(4, 0x41)), false);
+  const first = b.snapshot();
+  assert.equal(first.limitExceeded, true);
+  assert.equal(first.limitCode, OUTPUT_LIMIT_CODE);
+  assert.equal(b.exceeded, true);
+  b.stop();
+  const second = b.snapshot();
+  assert.equal(second.limitExceeded, true);
+  assert.equal(second.limitCode, OUTPUT_LIMIT_CODE);
+  assert.equal(b.exceeded, true);
+  assert.deepEqual(second.cache, first.cache);
+  assert.deepEqual(second.bytes, first.bytes);
+});
+
+test('F4-29 stop 后继续 push：不缓存、不扩容、预算不退还', () => {
+  const limits = { stdoutBytes: 32, stderrBytes: 32, totalBytes: 48 };
+  const b = createOutputBudget(limits);
+  assert.equal(b.push('stdout', Buffer.alloc(4, 0x41)), true);
+  b.stop();
+  const before = b.snapshot();
+  assert.equal(b.stopped, true);
+  for (let i = 0; i < 10; i += 1) {
+    assert.equal(b.push('stdout', Buffer.alloc(8, 0x41)), false);
+  }
+  const after = b.snapshot();
+  assert.deepEqual(after.cache, before.cache);
+  assert.deepEqual(after.bytes, before.bytes);
+  assert.deepEqual(after.occupied, before.occupied);
+  assert.equal(after.raw.stdout, before.raw.stdout);
+});
+
+test('F4-30 非法 UTF-8 不绕过缓存容量限制：按单字节计费且对象有界', () => {
+  const limits = { stdoutBytes: 8, stderrBytes: 8, totalBytes: 16 };
+  const b = createOutputBudget(limits);
+  const illegal = Buffer.from([0xc0]);
+  for (let i = 0; i < 8; i += 1) {
+    assert.equal(b.push('stdout', illegal), true, `第 ${i + 1} 个非法字节应可缓存`);
+    const snap = b.snapshot();
+    assert.equal(snap.cache.objects.stdout, 1);
+    assert.equal(snap.pending.stdout, 0);
+  }
+  const full = b.snapshot();
+  f4AssertCacheBounds(full, limits, 'F4-30-full');
+  assert.equal(full.bytes.stdout, 8);
+  assert.equal(full.occupied.stdout, 8);
+  assert.equal(full.stdout, '\uFFFD'.repeat(8));
+  assert.equal(b.push('stdout', illegal), false);
+  const over = b.snapshot();
+  f4AssertCacheBounds(over, limits, 'F4-30-over');
+  assert.equal(over.limitExceeded, true);
+  assert.equal(over.cache.objects.stdout, 1);
+  assert.equal(over.cache.capacity.stdout, full.cache.capacity.stdout);
 });

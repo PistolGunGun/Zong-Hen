@@ -64,6 +64,15 @@ export function resolveOutputLimits(source) {
 /** 未完成字符的尾部暂存上限：UTF-8 最长 4 字节，未完成部分最多 3 字节 */
 export const UTF8_MAX_PENDING = 3;
 
+/**
+ * 缓存结构的页大小（F4）：每条流的缓存是一个按需扩容的 Buffer，容量按该页大小向上取整，
+ * 并封顶在预算内。页大小只影响「未写满部分的余量」，不影响可缓存字节数。
+ */
+export const OUTPUT_CACHE_PAGE_BYTES = 64 * 1024;
+
+/** 空视图常量：未写入任何字节时对外返回同一个空 Buffer，不额外分配对象 */
+const EMPTY_BUFFER = Buffer.alloc(0);
+
 /** 按首字节推断 UTF-8 字符长度；非法首字节（0xC0/0xC1、0xF5+、孤立尾字节）返回 0 */
 export function utf8CharLength(lead) {
   if (lead <= 0x7f) return 1;
@@ -160,7 +169,72 @@ export function truncateAtCharBoundary(buf, maxBytes) {
 export function createOutputBudget(options = {}) {
   const limits = resolveOutputLimits(options);
   const streamLimit = { stdout: limits.stdoutBytes, stderr: limits.stderrBytes };
-  const chunks = { stdout: [], stderr: [] };
+  // F4：缓存结构。每条流恒为「0 或 1 个按需扩容的 Buffer」，容量按页向上取整并封顶在预算内。
+  // 旧实现用 chunks[key].push(part) 无限追加：字节数虽被 allowance 卡住，但每来一个 data 事件
+  // 就永久多一个数组元素和一个独立 Buffer 对象，每次 1 字节的极小分片会让对象数量没有上界。
+  const stores = { stdout: createStreamStore('stdout'), stderr: createStreamStore('stderr') };
+
+  /**
+   * 单流缓存：一个按需扩容的 Buffer，长期持有的对象数量恒为 0 或 1。
+   * 扩容按页翻倍并封顶在 min(单流预算, 合计预算)，扩容次数 ≤ log2(预算/页)。
+   */
+  function createStreamStore(key) {
+    const hardCap = Math.min(streamLimit[key], limits.totalBytes);
+    let buffer = null;
+    let length = 0;
+    let capacity = 0;
+    let allocations = 0;
+
+    /** 扩容到放得下 extra 字节；超过预算硬上限返回 false，由调用方按超限处理 */
+    function ensure(extra) {
+      const need = length + extra;
+      if (need <= capacity) return true;
+      if (need > hardCap) return false;
+      let next = capacity === 0 ? Math.min(OUTPUT_CACHE_PAGE_BYTES, hardCap) : capacity;
+      while (next < need) next *= 2;
+      if (next > hardCap) next = hardCap;
+      const grown = Buffer.allocUnsafe(next);
+      if (length > 0) buffer.copy(grown, 0, 0, length);
+      buffer = grown;
+      capacity = next;
+      allocations += 1;
+      return true;
+    }
+
+    return {
+      /** 把片段复制进自有 Buffer：外部 chunk 引用不再被长期持有 */
+      write(part) {
+        if (part.length === 0) return true;
+        if (!ensure(part.length)) return false;
+        part.copy(buffer, length);
+        length += part.length;
+        return true;
+      },
+      view() {
+        return buffer === null ? EMPTY_BUFFER : buffer.subarray(0, length);
+      },
+      get bytes() {
+        return length;
+      },
+      get capacity() {
+        return capacity;
+      },
+      get objects() {
+        return buffer === null ? 0 : 1;
+      },
+      get allocations() {
+        return allocations;
+      },
+    };
+  }
+
+  /** 写入完整字符片段；理论不会失败（片段已受 allowance 约束），万一失败按超限处理，不静默丢字节 */
+  function writeChunk(key, part) {
+    if (part.length === 0) return;
+    if (stores[key].write(part)) return;
+    exceeded = true;
+    exceededStream = key;
+  }
   const kept = { stdout: 0, stderr: 0 };
   const raw = { stdout: 0, stderr: 0 };
   // 已占用的预算字节：pending 从收到那一刻起就计费（不依赖 kept/totalKept）。
@@ -214,7 +288,7 @@ export function createOutputBudget(options = {}) {
       const part =
         accepted > 0 ? truncateAtCharBoundary(work.subarray(0, cut), accepted) : Buffer.alloc(0);
       if (part.length > 0) {
-        chunks[key].push(part);
+        writeChunk(key, part);
         kept[key] += part.length;
         totalKept += part.length;
       }
@@ -232,7 +306,7 @@ export function createOutputBudget(options = {}) {
     if (cut > 0) {
       // pending 转完整缓存：字节已经计费，这里只搬迁，不再增加占用。
       const part = work.subarray(0, cut);
-      chunks[key].push(part);
+      writeChunk(key, part);
       kept[key] += part.length;
       totalKept += part.length;
     }
@@ -260,8 +334,8 @@ export function createOutputBudget(options = {}) {
   /** 取当前缓存快照；任何时刻调用结果一致，与 close/error/timeout 的先后无关 */
   function snapshot() {
     return {
-      stdout: Buffer.concat(chunks.stdout).toString('utf8'),
-      stderr: Buffer.concat(chunks.stderr).toString('utf8'),
+      stdout: stores.stdout.view().toString('utf8'),
+      stderr: stores.stderr.view().toString('utf8'),
       bytes: { stdout: kept.stdout, stderr: kept.stderr, total: totalKept },
       occupied: { stdout: occupied.stdout, stderr: occupied.stderr, total: totalOccupied },
       raw: { stdout: raw.stdout, stderr: raw.stderr, total: totalRaw },
@@ -270,6 +344,22 @@ export function createOutputBudget(options = {}) {
       limitExceededStream: exceededStream,
       limitCode: exceeded ? OUTPUT_LIMIT_CODE : null,
       pending: { stdout: pendings.stdout.length, stderr: pendings.stderr.length },
+      // F4：缓存结构统计。objects 是长期持有的 Buffer 对象数（每流恒为 0 或 1），
+      // capacity 是已分配的容量（按页向上取整，封顶在预算内），bytes 是实际缓存字节数。
+      cache: {
+        objects: { stdout: stores.stdout.objects, stderr: stores.stderr.objects },
+        capacity: {
+          stdout: stores.stdout.capacity,
+          stderr: stores.stderr.capacity,
+          total: stores.stdout.capacity + stores.stderr.capacity,
+        },
+        allocations: { stdout: stores.stdout.allocations, stderr: stores.stderr.allocations },
+        bytes: {
+          stdout: stores.stdout.bytes,
+          stderr: stores.stderr.bytes,
+          total: stores.stdout.bytes + stores.stderr.bytes,
+        },
+      },
     };
   }
 
