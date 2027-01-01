@@ -862,7 +862,7 @@ export class Store {
       const failure = this.writeFailure || state.writeFailure || {};
       const file = failure.file || '';
       const code = failure.errorCode ? `[${failure.errorCode}]` : '';
-      const reason = failure.operation === 'serialize' ? '记录序列化失败' : '数据文件写入失败';
+      const reason = '数据文件写入失败';
       throw new StoreUnavailableError(
         `Store 不可用（状态 ${STORE_STATE.DEGRADED_WRITE_FAILED}）：${file}${code} ${reason}` +
           `${failure.errorSummary ? `：${failure.errorSummary}` : ''}；拒绝执行 ${operation}`,
@@ -945,15 +945,14 @@ export class Store {
    * - 只保留 readDiagnostics() 可用，它不读索引，只报状态。
    * 恢复只有一条路：重新构造 Store，由 _replay() 以磁盘为准重建索引（R37-25-04）。
    */
-  _enterWriteFailure(file, err, operation) {
-    const serializeFailed = operation === 'serialize';
-    // 序列化失败与磁盘追加失败必须分开：前者一个字节都没写，后者可能已经写进去了
-    const errorCode = serializeFailed ? 'SERIALIZE_FAILED' : String((err && err.code) || 'UNKNOWN');
-    const errorSummary =
-      sanitizeErrorMessage((err && err.message) || err) || (serializeFailed ? '记录序列化失败' : '数据文件写入失败');
+  _enterWriteFailure(file, err) {
+    // R37-25-S01：本方法只处理「磁盘追加失败」—— 那是唯一可能已经写进去一半的故障。
+    // 序列化失败在 _append() 里直接抛出原始异常，不走到这里，也就不会误锁整个 Store。
+    const errorCode = String((err && err.code) || 'UNKNOWN');
+    const errorSummary = sanitizeErrorMessage((err && err.message) || err) || '数据文件写入失败';
     const failure = {
       file: path.basename(String(file || '')),
-      operation: serializeFailed ? 'serialize' : 'append',
+      operation: 'append',
       errorCode,
       errorSummary,
     };
@@ -965,7 +964,7 @@ export class Store {
     this.readState = state;
     return new StoreUnavailableError(
       `Store 不可用（状态 ${STORE_STATE.DEGRADED_WRITE_FAILED}）：${failure.file} ` +
-        `${serializeFailed ? '记录序列化失败' : '写入失败'}[${errorCode}] ${errorSummary}；` +
+        `写入失败[${errorCode}] ${errorSummary}；` +
         '已停止提供读写，需重新初始化 Store',
       {
         readState: state.findings || STORE_READ_STATE.READABLE,
@@ -979,7 +978,7 @@ export class Store {
   /**
    * 唯一的磁盘追加出口（R37-25-01）。
    * 成功返回之前不许动内存索引：调用方必须先把记录写进磁盘，拿到正常返回后才有资格 set Map。
-   * 失败一律抛出并锁定 Store，绝不用「吞掉异常 + 返回成功」把写入失败伪装成写成功。
+   * 磁盘追加失败一律抛出并锁定 Store，绝不用「吞掉异常 + 返回成功」把写入失败伪装成写成功。
    */
   _append(file, obj) {
     // 已降级的 Store 不再接受任何写入：继续追加只会加深磁盘与内存的分歧
@@ -988,12 +987,14 @@ export class Store {
     try {
       payload = JSON.stringify(obj) + '\n';
     } catch (err) {
-      throw this._enterWriteFailure(file, err, 'serialize');
+      // R37-25-S01：序列化失败没碰过磁盘，磁盘与内存仍然一致，只让这一次调用失败。
+      // 调用方必须收到异常（本次写入确实没完成），但 Store 不降级、不需要重新初始化。
+      throw err;
     }
     try {
       fs.appendFileSync(file, payload, 'utf8');
     } catch (err) {
-      throw this._enterWriteFailure(file, err, 'append');
+      throw this._enterWriteFailure(file, err);
     }
   }
 

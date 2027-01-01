@@ -17,7 +17,7 @@
  * 全部用例都使用真实 Store 实例 + 真实 JSONL 文件（临时目录），不做纯内存模拟：
  * - 写入前失败：用「同名目录占住数据文件」制造真实 EISDIR，另配一段 errno 注入做对照；
  * - 写入后抛错：真实执行一次 appendFileSync，再抛错，模拟「写进去了才报错」的不确定态；
- * - 序列化失败：真实循环引用对象，验证与磁盘失败区分开。
+ * - 序列化失败：真实循环引用对象，验证只让本次调用失败、不锁定 Store（第二十五轮补充 R37-25-S01）。
  */
 
 import test from 'node:test';
@@ -147,6 +147,21 @@ function failAppendFrom(nth, code, fn) {
   };
   try {
     return fn();
+  } finally {
+    fs.appendFileSync = original;
+  }
+}
+
+/** 统计 appendFileSync 是否被调用（序列化失败时不该碰磁盘） */
+function spyAppend(fn) {
+  const original = fs.appendFileSync;
+  const calls = [];
+  fs.appendFileSync = (...args) => {
+    calls.push(args);
+    return original.apply(fs, args);
+  };
+  try {
+    return { calls, error: capture(fn) };
   } finally {
     fs.appendFileSync = original;
   }
@@ -491,26 +506,161 @@ test('R37-25-02-D-01 写入失败后 readDiagnostics 仍可用，且字段完整
   }
 });
 
-test('R37-25-02-D-02 序列化失败与磁盘失败区分开，且同样失败关闭', () => {
+test('R37-25-02-D-02 序列化失败只让本次调用失败，Store 不降级（第二十五轮补充修正）', () => {
   const dir = mkTmp('d02');
   try {
     const store = new Store(dir);
+    const baseline = store.readDiagnostics();
     const circular = { file: 'src/r37.js', seq: 1 };
     circular.self = circular;
 
     const err = capture(() => store.recordChange(circular));
-    assert.ok(err instanceof StoreUnavailableError);
-    assert.equal(err.storeState, WRITE_FAILED);
+    // 调用方必须知道这次写入没完成，但序列化失败不是「Store 不可用」
+    assert.ok(err instanceof TypeError, '必须抛出 JSON.stringify 的原始 TypeError');
+    assert.ok(!(err instanceof StoreUnavailableError), '序列化失败不应报成 StoreUnavailableError');
 
-    const diag = store.readDiagnostics();
-    assert.equal(diag.writeFailure.operation, 'serialize', '序列化失败必须与磁盘追加失败区分');
-    assert.equal(diag.writeFailure.errorCode, 'SERIALIZE_FAILED');
-    assert.equal(diag.writeFailure.file, 'changes.jsonl');
     assert.equal(countRecords(store.changesFile), 0, '序列化失败时一个字节都不该落盘');
-    assert.equal(diag.indexed.changes, 0);
-    assertWriteLocked(store, 'serialize');
+    const diag = store.readDiagnostics();
+    assert.equal(diag.degraded, false, '序列化失败不得把 readState 标记为降级');
+    assert.equal(diag.writable, true, '序列化失败后 Store 必须仍然可写');
+    assert.equal(diag.storeState, baseline.storeState, 'storeState 必须保持原值');
+    assert.equal(diag.writeFailure, null, '序列化失败不得写入 writeFailure');
+    assert.equal(diag.indexed.changes, 0, '内存 Map 不得变化');
+    assert.equal(store.writeFailure, null, 'writeFailure 必须保持 null');
   } finally {
     rmTmp(dir);
+  }
+});
+
+/* ========== S. 序列化失败隔离（第二十五轮补充修复 R37-25-S01） ========== */
+
+test('R37-25-S-A 循环引用序列化失败 → 不碰磁盘、不动内存、不降级', () => {
+  const dir = mkTmp('sa');
+  try {
+    const store = new Store(dir);
+    const baseline = store.readDiagnostics();
+
+    const circular = {};
+    circular.self = circular;
+
+    const { calls, error } = spyAppend(() => store.recordChange(circular));
+    assert.ok(error instanceof TypeError, '必须抛出原始 TypeError');
+    assert.equal(calls.length, 0, '序列化失败时不得调用 appendFileSync');
+
+    assert.equal(countRecords(store.changesFile), 0, '磁盘不得新增记录');
+    const diag = store.readDiagnostics();
+    assert.equal(diag.indexed.changes, 0, '内存 Map 不得变化');
+    assert.equal(diag.degraded, false, 'readState.degraded 必须仍为 false');
+    assert.equal(diag.writable, true, '必须仍然可写');
+    assert.equal(diag.storeState, baseline.storeState, 'storeState 必须保持原状态');
+    assert.equal(diag.writeFailure, null, 'writeFailure 不存在或保持 null');
+    assert.equal(store.writeFailure, null);
+    assert.deepEqual(diag.files, baseline.files, '逐文件读取状态不得被序列化失败改动');
+  } finally {
+    rmTmp(dir);
+  }
+});
+
+test('R37-25-S-B 序列化失败后不重建 Store，合法写入仍成功且磁盘内存一致', () => {
+  const dir = mkTmp('sb');
+  try {
+    const store = new Store(dir);
+
+    const circular = {};
+    circular.self = circular;
+    assert.throws(() => store.recordChange(circular), TypeError);
+
+    // 不重新初始化，直接走正常写入
+    const change = store.recordChange({ file: 'src/after.js', rootPath: dir, seq: 2, note: 'after-serialize-fail' });
+    assert.ok(change.id, '合法写入必须成功');
+
+    assert.equal(countRecords(store.changesFile), 1, '磁盘必须恰好落 1 条');
+    const onDisk = readRecords(store.changesFile);
+    assert.equal(onDisk.length, 1);
+    assert.equal(onDisk[0].id, change.id, '磁盘记录必须是这次合法写入');
+
+    const diag = store.readDiagnostics();
+    assert.equal(diag.indexed.changes, 1, '内存 Map 必须与磁盘一致');
+    assert.equal(diag.degraded, false);
+    assert.equal(diag.writable, true);
+    assert.equal(diag.writeFailure, null);
+
+    assert.equal(store.listChanges().length, 1);
+    assert.equal(store.getChange(change.id).id, change.id);
+
+    // 重启后（由 _replay 以磁盘为准）也必须一致
+    const reopened = new Store(dir);
+    assert.equal(reopened.listChanges().length, 1);
+    assert.equal(reopened.getChange(change.id).id, change.id);
+    assert.equal(reopened.readDiagnostics().degraded, false);
+  } finally {
+    rmTmp(dir);
+  }
+});
+
+test('R37-25-S-C 序列化失败不能污染 stats / listFindings / listChanges / getChange / readDiagnostics', () => {
+  const dir = mkTmp('sc');
+  try {
+    const store = new Store(dir);
+    const change = seedChange(store, { seq: 4 });
+    seedFinding(store, { message: '序列化失败之前的问题' });
+
+    const statsBefore = store.stats();
+    const findingsBefore = store.listFindings().map((item) => item.id);
+    const changesBefore = store.listChanges().map((item) => item.id);
+    const changeBefore = JSON.stringify(store.getChange(change.id));
+    const diagBefore = store.readDiagnostics();
+
+    const circular = {};
+    circular.self = circular;
+    assert.throws(() => store.recordChange(circular), TypeError);
+
+    assert.deepEqual(store.stats(), statsBefore, 'stats() 必须与失败前一致');
+    assert.deepEqual(store.listFindings().map((item) => item.id), findingsBefore, 'listFindings() 必须正常');
+    assert.deepEqual(store.listChanges().map((item) => item.id), changesBefore, 'listChanges() 必须正常');
+    assert.equal(JSON.stringify(store.getChange(change.id)), changeBefore, 'getChange() 必须正常');
+
+    const diagAfter = store.readDiagnostics();
+    assert.equal(diagAfter.degraded, diagBefore.degraded);
+    assert.equal(diagAfter.storeState, diagBefore.storeState);
+    assert.equal(diagAfter.writable, diagBefore.writable);
+    assert.deepEqual(diagAfter.files, diagBefore.files);
+
+    // 读路径正常还不够：写路径也必须还能用
+    const after = store.upsertFindings([finding({ message: '序列化失败之后的写入' })], { seq: 5 });
+    assert.equal(after.created.length, 1, '序列化失败后仍应能正常写入 finding');
+    assert.equal(store.readDiagnostics().degraded, false);
+  } finally {
+    rmTmp(dir);
+  }
+});
+
+test('R37-25-S-D 磁盘追加失败仍然锁定整个 Store（写入前失败与写入后抛错都不回退）', () => {
+  const dir1 = mkTmp('sd1');
+  const dir2 = mkTmp('sd2');
+  try {
+    // D1：写入前失败（一个字节都没写）依然必须锁定
+    const store1 = new Store(dir1);
+    const err1 = capture(() => failAppend('EACCES', () => seedChange(store1)));
+    assert.ok(err1 instanceof StoreUnavailableError, '磁盘写失败必须抛 StoreUnavailableError');
+    assert.equal(err1.storeState, WRITE_FAILED);
+    const diag1 = store1.readDiagnostics();
+    assert.equal(diag1.writeFailure.operation, 'append', '失败环节必须是 append');
+    assert.equal(diag1.writeFailure.errorCode, 'EACCES');
+    assert.equal(diag1.writeFailure.file, 'changes.jsonl');
+    assertWriteLocked(store1, 'S-D 写入前失败');
+
+    // D2：写入后才抛错（结果不确定）依然必须锁定，且内存不提交
+    const store2 = new Store(dir2);
+    const err2 = capture(() => appendThenThrow('EIO', () => seedChange(store2)));
+    assert.ok(err2 instanceof StoreUnavailableError);
+    assert.equal(err2.storeState, WRITE_FAILED);
+    assert.equal(countRecords(store2.changesFile), 1, '磁盘确实写进去了');
+    assert.equal(store2.readDiagnostics().indexed.changes, 0, '内存不得提交');
+    assertWriteLocked(store2, 'S-D 写入后抛错');
+  } finally {
+    rmTmp(dir1);
+    rmTmp(dir2);
   }
 });
 
