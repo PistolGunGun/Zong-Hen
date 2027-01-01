@@ -1753,8 +1753,12 @@ test('R33-23-L 中文与 Unicode 空格路径：路径脱敏而中文描述保�
 });
 
 test('R33-23-M 空格路径后的错误描述不吞并，诊断字段保持完整', () => {
+  // 第二十二轮（R33-21-01）：`permission denied` 与合法目录名同形，词表不再是边界证据，
+  // 整段并入 `<path>`；宁可吞掉描述，也不允许空格目录名留在诊断里。
   const desc = probeReadErrorMessage('open /tmp/My Project permission denied', 'r23m1');
-  assert.equal(desc, 'open <path> permission denied', `错误描述不得并入路径：${desc}`);
+  assert.equal(desc, 'open <path>', `描述词同形目录名必须整段脱敏：${desc}`);
+  assert.ok(!desc.includes('permission'), `描述词不得残留：${desc}`);
+  assert.ok(!desc.includes('My Project'), `空格目录名不得残留：${desc}`);
 
   const single = probeReadErrorMessage('open /My Folder: permission denied', 'r23m2');
   assert.equal(single, 'open <path>: permission denied', `单级空格路径后的描述必须保留：${single}`);
@@ -1803,13 +1807,20 @@ test('R33-24-B Windows 含空格项目目录：整条路径脱敏', () => {
 });
 
 test('R33-24-C 小写空格路径后接 permission denied：描述保留', () => {
+  // 第二十二轮（R33-21-01）：`D:\data\my permission denied` 是同一种结构，那里的
+  // `permission denied` 是目录名。词表判不出差别，只能整段脱敏 —— 断言随之收紧。
   const message = probeReadErrorMessage('D:\\data\\my folder permission denied', 'r24c');
-  assert.equal(message, '<path> permission denied', `描述词不得并入路径：${message}`);
+  assert.equal(message, '<path>', `描述词不得作为路径边界：${message}`);
+  assert.ok(!message.includes('permission'), `描述词不得残留：${message}`);
+  assert.ok(!message.includes('my folder'), `空格目录名不得残留：${message}`);
 });
 
 test('R33-24-D 小写空格路径后接 access failed：描述保留', () => {
+  // 第二十二轮（R33-21-01）：同 C，`access failed` 可能是目录名，整段脱敏。
   const message = probeReadErrorMessage('D:\\data\\my folder access failed', 'r24d');
-  assert.equal(message, '<path> access failed', `access 必须按描述词处理：${message}`);
+  assert.equal(message, '<path>', `access 不得作为路径边界：${message}`);
+  assert.ok(!message.includes('access'), `描述词不得残留：${message}`);
+  assert.ok(!message.includes('my folder'), `空格目录名不得残留：${message}`);
 });
 
 test('R33-24-E 小写空格路径后接 error：整段安全降级', () => {
@@ -1842,8 +1853,11 @@ test('R33-24-I POSIX 空格目录多级路径：整条路径脱敏', () => {
 });
 
 test('R33-24-J POSIX 小写空格路径后接 permission denied：描述保留', () => {
+  // 第二十二轮（R33-21-01）：POSIX 侧同理，`/tmp/permission denied` 是合法目录，整段脱敏。
   const message = probeReadErrorMessage('/tmp/my folder permission denied', 'r24j');
-  assert.equal(message, '<path> permission denied', `POSIX 描述词不得并入路径：${message}`);
+  assert.equal(message, '<path>', `POSIX 描述词不得作为边界：${message}`);
+  assert.ok(!message.includes('permission'), `描述词不得残留：${message}`);
+  assert.ok(!message.includes('my folder'), `空格目录名不得残留：${message}`);
 });
 
 test('R33-24-K 两条 POSIX 空格路径：分别脱敏', () => {
@@ -1891,14 +1905,19 @@ test('R33-24-Q 含括号与句尾标点的 Windows 路径：路径完整脱敏',
 /* ===================== R33-24 加固：描述词扩充后的反例保护 =====================
  * 描述词表扩充到 access / is / are / was / were 等词之后，最容易出现的退化是
  * 「把描述词当路径」或「把合法目录名当描述词」。下面锁定两侧边界。
+ *
+ * 第二十二轮（R33-21-01）起描述词表整体删除：两条边界里「词表保留描述」这一侧不再成立，
+ * 统一改为整段脱敏。测试名称保留不动，只把断言收紧到更强的一侧。
  */
 
 test('R33-24 加固：扩充的描述词仍原样保留', () => {
   const missing = probeReadErrorMessage('open D:\\data\\report is missing', 'r24x1');
-  assert.equal(missing, 'open <path> is missing', `is 必须作为描述词保留：${missing}`);
+  assert.equal(missing, 'open <path>', `is 不得作为路径边界：${missing}`);
+  assert.ok(!missing.includes('is missing'), `描述词不得残留：${missing}`);
 
   const notFound = probeReadErrorMessage('open D:\\data\\report was not found', 'r24x2');
-  assert.equal(notFound, 'open <path> was not found', `was 必须作为描述词保留：${notFound}`);
+  assert.equal(notFound, 'open <path>', `was 不得作为路径边界：${notFound}`);
+  assert.ok(!notFound.includes('was not found'), `描述词不得残留：${notFound}`);
 });
 
 test('R33-24 加固：常见目录名不被描述词表误伤', () => {
@@ -1914,7 +1933,7 @@ test('R33-24 加固：连续调用结果稳定', () => {
   const first = probeReadErrorMessage(raw, 'r24x5');
   const second = probeReadErrorMessage(raw, 'r24x6');
   assert.equal(first, second, `同一输入连续两次结果必须一致：${first} vs ${second}`);
-  assert.equal(first, '<path> access failed', `稳定结果必须是脱敏后的形态：${first}`);
+  assert.equal(first, '<path>', `稳定结果必须是整段脱敏形态：${first}`);
 });
 
 /* ===================== R33-25：绝对路径残留的结构化收敛（第二十一轮定向修复） =====================
@@ -1955,10 +1974,12 @@ const R33_25_EXPECTATIONS = [
   ['R33-25-J', 'D:\\Users\\Administrator\\Desktop\\My Projects\\ZongHen', '<path>',
     ['My Projects', 'ZongHen', 'Administrator']],
   ['R33-25-K', 'D:\\data\\My Folder\\src\\index.js', '<path>', ['My Folder', 'index.js']],
-  ['R33-25-L', 'D:\\data\\my folder permission denied', '<path> permission denied', ['my folder', 'data']],
-  ['R33-25-M', 'D:\\data\\my folder access failed', '<path> access failed', ['my folder', 'data']],
-  ['R33-25-N', 'D:\\data\\my folder was not found', '<path> was not found', ['my folder', 'data']],
-  ['R33-25-O', 'D:\\data\\my folder is missing', '<path> is missing', ['my folder', 'data']],
+  // 第二十二轮（R33-21-01）：`permission denied` / `access failed` 等与合法目录名同形，
+  // 词表裁剪已删除，整段并入 `<path>`；forbidden 同步补上描述词本身。
+  ['R33-25-L', 'D:\\data\\my folder permission denied', '<path>', ['my folder', 'data', 'permission denied']],
+  ['R33-25-M', 'D:\\data\\my folder access failed', '<path>', ['my folder', 'data', 'access failed']],
+  ['R33-25-N', 'D:\\data\\my folder was not found', '<path>', ['my folder', 'data', 'was not found']],
+  ['R33-25-O', 'D:\\data\\my folder is missing', '<path>', ['my folder', 'data', 'is missing']],
   // ---- UNC ----
   ['R33-25-P', '\\\\server\\my share\\my error\\file.jsonl', '<path>',
     ['my share', 'file.jsonl', 'server']],
@@ -2088,9 +2109,10 @@ test('R33-SEC-06 边界无法判定时安全降级：宁吞描述不漏路径', 
   const single = probeReadErrorMessage('D:\\data\\my folder error', 'sec06a');
   assert.equal(single, '<path>', `sec06a：边界不明时必须整段降级：${single}`);
 
-  // 尾部是两个以上描述词，才把描述还给文本
+  // 第二十二轮（R33-21-01）：连续描述词同样是合法目录名的形态，一律整段降级
   const double = probeReadErrorMessage('D:\\data\\my folder permission denied', 'sec06b');
-  assert.equal(double, '<path> permission denied', `sec06b：连续描述词可以保留：${double}`);
+  assert.equal(double, '<path>', `sec06b：连续描述词也必须整段降级：${double}`);
+  assert.ok(!double.includes('permission denied'), `sec06b：描述词不得残留：${double}`);
 });
 
 test('R33-SEC-07 描述原文不得出现在诊断其他字段里', () => {
@@ -2126,4 +2148,179 @@ test('R33-25-STABLE 连续调用无状态残留', () => {
   const second = probeSanitizedMessage(raw, 'r25st2');
   assert.equal(first, second, `同一输入连续两次结果必须一致：${first} vs ${second}`);
   assert.equal(first, '<path>', `结果必须是脱敏形态：${first}`);
+});
+
+/* ===================== R33-22：描述词与合法目录名冲突（第二十二轮定向修复 R33-21-01） =====================
+ * 第二十一轮用「连续两个以上描述词」判定路径尾部描述，但合法目录名可以是同样的词：
+ * `D:\data\my permission denied` 里 `permission denied` 就是目录名本身，被裁掉就等于泄露路径。
+ * 第二十二轮删除词表裁剪，尾部边界只由结构事实决定（扩展名、句末标点、连接词后新路径）：
+ * 判不出来就整段并入 `<path>`——宁可吞描述，不允许留下路径片段。
+ *
+ * 命名说明：历史测试已占用 R33-22-A~N 与 R33-23-A~M，本轮新增用例统一用 R + 两位序号，避免撞号。
+ */
+
+/** [编号, 原始消息, 不得残留片段]：全部要求整段脱敏为 `<path>` */
+const R33_22_PATH_EXPECTATIONS = [
+  ['R33-22-R01', 'D:\\data\\my permission denied', ['permission denied', 'my ', 'data']],
+  ['R33-22-R02', 'D:\\data\\permission denied', ['permission denied', 'data']],
+  ['R33-22-R03', 'D:\\data\\my error', ['my error', 'data']],
+  ['R33-22-R04', 'D:\\data\\my file', ['my file', 'data']],
+  ['R33-22-R05', 'D:\\data\\my access denied', ['access denied', 'my ', 'data']],
+  ['R33-22-R06', 'D:\\data\\my directory', ['my directory', 'data']],
+  ['R33-22-R07', 'D:\\data\\my and folder', ['my and folder', 'data']],
+  ['R33-22-R08', '/tmp/my permission denied', ['permission denied', 'my ', 'tmp']],
+  ['R33-22-R09', '/tmp/permission denied', ['permission denied', 'tmp']],
+  ['R33-22-R10', '/root/my error', ['my error', 'root']],
+  ['R33-22-R11', '\\\\server\\share\\permission denied', ['permission denied', 'share', 'server']],
+  ['R33-22-R12', '\\\\server\\share\\my error', ['my error', 'share', 'server']],
+];
+
+test('R33-22-R01~R12 描述词同名目录名：整段脱敏且路径片段不得残留', () => {
+  let index = 0;
+  for (const [id, raw, forbidden] of R33_22_PATH_EXPECTATIONS) {
+    index += 1;
+    const message = probeSanitizedMessage(raw, `r22p${index}`);
+    assert.equal(message, '<path>', `${id} 必须整段脱敏：${raw} → ${message}`);
+    for (const piece of forbidden) {
+      assert.ok(!message.includes(piece), `${id} 不得残留「${piece}」：${message}`);
+    }
+  }
+});
+
+test('R33-22-R13 错误码与有明确边界的描述必须保留，路径整段消失', () => {
+  const raw = "EACCES: permission denied, open 'D:\\data\\my permission denied'";
+  const { diag } = probeDiagnosticsWithMessage(raw, 'r22p13');
+  const message = String(diag.files.findings.errorMessage || '');
+  assert.equal(message, 'EACCES: permission denied, open <path>',
+    `错误码与逗号后的描述必须保留、路径必须消失：${message}`);
+  assert.ok(!message.includes('my permission denied'), `路径片段不得残留：${message}`);
+  assertNoFragments(diag, ['my permission denied'], 'R33-22-R13');
+  assert.equal(diag.files.findings.errorCode, 'EACCES', 'errorCode 字段必须保留');
+});
+
+/* ===================== R33-23：空格后的括号与方括号路径段（第二十二轮定向修复 R33-21-02） =====================
+ * 旧实现把「空格后的括号」当成描述前兆：`D:\data\report (final)` 只吞到 `report`，
+ * `(final)` 原样留在诊断里。括号、方括号与空格本身就是合法文件名的一部分，
+ * 因此默认并入路径；只有末段已带扩展名、括号闭合、闭合后立即是边界时才算描述（`a.jsonl (EACCES)`）。
+ * 未闭合括号一律按路径内容处理：宁多吞，不漏路径。
+ */
+
+/** [编号, 原始消息, 期望结果, 不得残留片段] */
+const R33_23_EXPECTATIONS = [
+  ['R33-23-R01', 'D:\\data\\report (final)', '<path>', ['report', 'final', 'data']],
+  ['R33-23-R02', 'D:\\data\\report [backup]', '<path>', ['report', 'backup', 'data']],
+  ['R33-23-R03', 'D:\\data\\release (old version)', '<path>', ['release', 'old version', 'data']],
+  ['R33-23-R04', 'D:\\data\\backup [2026 archive]', '<path>', ['backup', 'archive', 'data']],
+  ['R33-23-R05', 'D:\\data\\report (final)\\data.jsonl', '<path>', ['report', 'final', 'data.jsonl']],
+  ['R33-23-R06', 'D:\\data\\report [backup]\\data.jsonl', '<path>', ['report', 'backup', 'data.jsonl']],
+  ['R33-23-R07', '/tmp/report (final)', '<path>', ['report', 'final', 'tmp']],
+  ['R33-23-R08', '/tmp/project [private data]', '<path>', ['project', 'private data', 'tmp']],
+  ['R33-23-R09', '\\\\server\\share\\report (backup)', '<path>', ['report', 'backup', 'share']],
+  ['R33-23-R10', '\\\\server\\share\\project [archive]', '<path>', ['project', 'archive', 'share']],
+  ['R33-23-R11', '(D:\\data\\report (final)) is locked', '(<path>) is locked', ['report', 'final', 'data']],
+  ['R33-23-R12', 'D:\\data\\report (final) access denied', '<path>', ['report', 'final', 'access denied', 'data']],
+  ['R33-23-R13', 'D:\\data\\report [backup]; retry later', '<path>; retry later', ['report', 'backup', 'data']],
+  ['R33-23-R14', 'D:\\data\\report (final) and D:\\backup [old]', '<path> and <path>',
+    ['report', 'final', 'backup', '[old]', 'data']],
+  ['R33-23-R15', 'D:\\data\\report (unfinished', '<path>', ['report', 'unfinished', 'data']],
+];
+
+test('R33-23-R01~R15 空格后的括号/方括号路径段：完整脱敏且不吞后续独立路径', () => {
+  let index = 0;
+  for (const [id, raw, expected, forbidden] of R33_23_EXPECTATIONS) {
+    index += 1;
+    const message = probeSanitizedMessage(raw, `r23p${index}`);
+    assert.equal(message, expected, `${id} 脱敏结果不符：${raw} → ${message}`);
+    for (const piece of forbidden) {
+      assert.ok(!message.includes(piece), `${id} 不得残留「${piece}」：${message}`);
+    }
+  }
+});
+
+test('R33-23-R16 带扩展名路径后的括号描述仍按描述保留（结构边界未被破坏）', () => {
+  const message = probeSanitizedMessage('open D:\\data\\report.jsonl (EACCES)', 'r23p16');
+  assert.equal(message, 'open <path> (EACCES)', `扩展名后的括号描述必须保留：${message}`);
+  assert.ok(!message.includes('report.jsonl'), `文件名不得残留：${message}`);
+});
+
+/* ===================== R33-22-SEC：普通文本 / URL / MIME 反例 =====================
+ * 安全加固最常见的副作用是「宁可多吞」演变成「乱吞」：普通英文句子被整段替换、
+ * URL 与 MIME 被当成路径。这里锁死反例方向，要求一字不改。
+ */
+
+const R33_22_PLAIN_TEXT_CASES = [
+  ['R33-22-T01', 'permission denied'],
+  ['R33-22-T02', 'access failed'],
+  ['R33-22-T03', 'error occurred'],
+  ['R33-22-T04', 'file not found'],
+  ['R33-22-T05', 'the final report is ready'],
+  ['R33-22-T06', 'please retry later'],
+];
+
+test('R33-22-T 普通描述文本：不得被无条件替换为 <path>', () => {
+  let index = 0;
+  for (const [id, raw] of R33_22_PLAIN_TEXT_CASES) {
+    index += 1;
+    const message = probeSanitizedMessage(raw, `r22t${index}`);
+    assert.equal(message, raw, `${id} 普通文本必须原样保留：${raw} → ${message}`);
+    assert.ok(!message.includes('<path>'), `${id} 不得出现占位符：${message}`);
+  }
+});
+
+test('R33-22-U URL / 协议 / MIME 反例：语义不得破坏，file:// 仍按路径脱敏', () => {
+  const keep = [
+    ['R33-22-U01', 'https://example.com/private/data'],
+    ['R33-22-U02', 'http://localhost:43117/health'],
+    ['R33-22-U03', 'application/json'],
+    ['R33-22-U04', 'text/plain'],
+  ];
+  let index = 0;
+  for (const [id, raw] of keep) {
+    index += 1;
+    const message = probeSanitizedMessage(raw, `r22u${index}`);
+    assert.equal(message, raw, `${id} URL/协议/MIME 必须原样保留：${raw} → ${message}`);
+  }
+  const fileUrl = probeSanitizedMessage('file:///home/user/data.jsonl', 'r22u5');
+  assert.equal(fileUrl, '<path>', `file:// 指向文件系统路径时必须脱敏：${fileUrl}`);
+});
+
+/* ===================== R33-23-PERF：逐字符扫描性能与异常输入（第二十二轮） =====================
+ * 逐字符扫描 + 括号配对是潜在性能风险：未闭合括号若每次都扫到串尾就是 O(n²)。
+ * 每条记录「输入长度 / 执行次数 / 耗时」，并对每类输入给出耗时上限。
+ */
+
+test('R33-23-PERF 超长与异常输入：耗时有界、不崩溃、尾段不泄漏', () => {
+  // 第三项 plain=true 表示该输入不含路径起点，输出必须保持普通文本（不得出现 <path>）
+  const cases = [
+    ['1KB 深路径', `D:\\${'seg\\'.repeat(210)}tail.jsonl`, false],
+    ['10KB 深路径', `D:\\${'seg\\'.repeat(2100)}tail.jsonl`, false],
+    ['100KB 深路径', `D:\\${'seg\\'.repeat(21000)}tail.jsonl`, false],
+    ['多路径并列', `open ${Array.from({ length: 200 }, (_, i) => `D:\\p${i}\\a.js`).join(' and ')}`, false],
+    ['大量空格', `D:\\${' '.repeat(20000)}tail.jsonl`, false],
+    ['大量括号', `D:\\${'(a)'.repeat(8000)}`, false],
+    ['大量未闭合括号', `D:\\${'(a '.repeat(8000)}`, false],
+    ['大量逗号分号冒号', `D:\\a${',:;'.repeat(8000)}`, false],
+    ['分号后长描述', `D:\\data\\a.jsonl; ${'word '.repeat(8000)}`, false],
+    ['路径起点密集', 'C:\\a'.repeat(8000), false],
+    ['无路径起点', 'permission denied '.repeat(4000), true],
+  ];
+  const report = [];
+  let index = 0;
+  for (const [label, raw, plain] of cases) {
+    index += 1;
+    const startedAt = Date.now();
+    const message = probeSanitizedMessage(raw, `r23perf${index}`);
+    const cost = Date.now() - startedAt;
+    report.push(`${label}: ${raw.length}B / 1 次 / ${cost}ms / 输出 ${message.length} 字符`);
+    console.log(`R33-23-PERF 单项：${label} ${raw.length}B 1 次 ${cost}ms`);
+    assert.ok(Number.isFinite(cost) && cost < 5000, `${label} 耗时必须可控（${cost}ms，长度 ${raw.length}）`);
+    if (plain) {
+      assert.ok(!message.includes('<path>'), `${label} 纯文本不得出现占位符：${message.slice(0, 80)}`);
+      assert.ok(message.startsWith('permission denied'), `${label} 纯文本必须原样保留：${message.slice(0, 80)}`);
+    } else {
+      assert.ok(!message.includes('tail.jsonl'), `${label} 尾段不得残留：${message.slice(0, 80)}`);
+    }
+  }
+  assert.equal(report.length, cases.length, '性能用例数量必须完整');
+  console.log(`R33-23-PERF 明细：${report.join(' | ')}`);
 });

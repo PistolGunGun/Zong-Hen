@@ -240,17 +240,13 @@ function isPlainRecord(value) {
 const RE_QUOTED = /'([^'\r\n]*)'|"([^"\r\n]*)"/g;
 
 /**
- * 描述词集合：只服务于第②步的尾部裁剪，不参与任何边界判断。
- * 表内词可以是合法目录名，所以只有连续出现两个以上时才当作自然语言描述。
+ * R33-21-01：不再保留描述词表。
+ *
+ * 词表无法区分「合法目录名」与「错误描述」：`D:\data\my permission denied` 与
+ * `D:\data\my folder permission denied` 结构同形，前者的两个词就是目录名本身，
+ * 后者才是错误描述。只要用词表裁剪，前一种输入必然留下路径片段——等于用泄露换可读性。
+ * 因此尾部边界只由结构事实决定（见 scanPathBodyEnd），判不出来时整体并入路径。
  */
-const PATH_DESC_WORDS = new Set([
-  'not', 'found', 'denied', 'permission', 'failed', 'failure', 'error', 'missing',
-  'invalid', 'unknown', 'refused', 'unavailable', 'exists', 'and', 'or', 'but',
-  'cannot', 'unable', 'already', 'locked', 'timeout', 'directory', 'file', 'too',
-  'many', 'because', 'while', 'when', 'expected', 'actual', 'then', 'also', 'after',
-  'before', 'again', 'retry', 'aborted', 'access', 'is', 'are', 'was', 'were', 'be',
-  'been', 'has', 'have', 'had',
-]);
 
 /**
  * 路径起点：只认结构，不认关键词。
@@ -299,10 +295,17 @@ function hasSeparatorAhead(text, from) {
   return false;
 }
 
-/** 找到与 openIndex 处 `(` 配对的 `)`，找不到返回 -1（说明括号属于句子，不是文件名） */
+/** 括号配对扫描上限：大量未闭合括号时避免逐次扫到串尾造成 O(n²)（R33-21-02 性能约束） */
+const PAREN_SCAN_LIMIT = 512;
+
+/**
+ * 找到与 openIndex 处 `(` 配对的 `)`，找不到返回 -1。
+ * 超过 PAREN_SCAN_LIMIT 仍未闭合同样按「找不到」处理，由调用方按路径内容处理。
+ */
 function findClosingParen(text, openIndex) {
   let depth = 0;
-  for (let i = openIndex; i < text.length; i += 1) {
+  const limit = Math.min(text.length, openIndex + PAREN_SCAN_LIMIT);
+  for (let i = openIndex; i < limit; i += 1) {
     const ch = text[i];
     if (ch === "'" || ch === '"' || ch === '\n' || ch === '\r') return -1;
     if (ch === '(') depth += 1;
@@ -315,6 +318,22 @@ function findClosingParen(text, openIndex) {
 }
 
 /**
+ * R33-21-02：空格后的括号段是否属于「路径之后的描述」。
+ *
+ * 必须三条结构事实同时成立，缺一即交回调用方当作路径内容：
+ * 末段已带扩展名、括号能闭合、闭合符之后立即是文本边界。
+ * 只靠「左括号前有空格」「右括号后没字符」「括号里是英文」都不足以判定——
+ * `D:\data\report (final)` 三条全占，但它就是路径。
+ */
+function isTrailingParenDescription(text, openIndex) {
+  const close = findClosingParen(text, openIndex);
+  if (close < 0) return false;
+  const after = text[close + 1];
+  return after === undefined || after === ' ' || after === '\t'
+    || after === ',' || after === ';' || after === ':';
+}
+
+/**
  * 从 bodyStart 开始扫描路径主体，返回路径「可能结束」的位置。
  *
  * 边界只认结构：
@@ -322,7 +341,8 @@ function findClosingParen(text, openIndex) {
  * - 空格之后出现新的路径起点；
  * - 末段已带扩展名时，其后的孤立词视为描述（`... d.jsonl failed`）——
  *   这条依赖「扩展名」这个结构事实，不是靠词表猜；
- * - 空格后的括号只有闭合后还接分隔符才算文件名（`(old)\ZongHen` 是路径，`(EACCES)` 是描述）。
+ * - 空格后的括号默认属于路径名（`report (final)`），只有末段已带扩展名且闭合后即边界时才算描述
+ *   （`a.jsonl (EACCES)`）；未闭合括号一并按路径内容吞掉，不允许因此泄露。
  * 识别不出的内容一律留在路径内，保证不把路径片段漏到诊断响应里。
  */
 function scanPathBodyEnd(text, bodyStart) {
@@ -343,12 +363,10 @@ function scanPathBodyEnd(text, bodyStart) {
       }
       if (isPathStartAt(text, next)) break;
       if (text[next] === '(') {
-        const close = findClosingParen(text, next);
-        if (close < 0) break;
-        // 闭合后路径还在延伸（`(1).jsonl`、`(old)\ZongHen`）才算文件名；闭合后是空白/标点就是描述
-        const afterParen = text[close + 1];
-        if (afterParen === undefined || afterParen === ' ' || afterParen === '\t'
-          || afterParen === ',' || afterParen === ';') break;
+        // R33-21-02：空格后的括号段默认属于路径名（`report (final)`、`release (old version)`）。
+        // 只有「末段已带扩展名 + 括号能闭合 + 闭合后立即是文本边界」同时成立，
+        // 才判为路径之后的描述（`a.jsonl (EACCES)`）。未闭合括号按路径内容处理：宁可多吞不可漏。
+        if (hasExtension && isTrailingParenDescription(text, next)) break;
         index = next;
         continue;
       }
@@ -411,35 +429,7 @@ function scanPathBodyEnd(text, bodyStart) {
   return index;
 }
 
-/**
- * 尾部描述裁剪：路径尾部是「两个及以上连续描述词」时把它们还给文本。
- * 单个描述词不裁（它可能本来就是目录名）；裁剪点不合法就放弃裁剪。
- */
-function trimTrailingDescription(text, start, end) {
-  let cut = end;
-  let words = 0;
-  let cursor = end;
-  for (;;) {
-    while (cursor > start && (text[cursor - 1] === ' ' || text[cursor - 1] === '\t')) cursor -= 1;
-    if (cursor <= start) break;
-    let wordStart = cursor;
-    while (wordStart > start
-      && text[wordStart - 1] !== ' ' && text[wordStart - 1] !== '\t'
-      && text[wordStart - 1] !== '\\' && text[wordStart - 1] !== '/') wordStart -= 1;
-    const word = text.slice(wordStart, cursor);
-    if (!word || !PATH_DESC_WORDS.has(word.toLowerCase())) break;
-    words += 1;
-    cut = wordStart - 1;
-    if (cut <= start) return end;
-    cursor = cut;
-  }
-  if (words < 2) return end;
-  const last = text[cut - 1];
-  if (last === '\\' || last === '/' || last === ' ' || last === '\t') return end;
-  return cut;
-}
-
-/** 逐条定位路径并替换成 `<path>`：结构扫描定范围，尾部描述裁剪做可读性优化 */
+/** 逐条定位路径并替换成 `<path>`：结构扫描定范围，不做词表裁剪（R33-21-01） */
 function redactPaths(text) {
   let output = '';
   let cursor = 0;
@@ -452,8 +442,7 @@ function redactPaths(text) {
       continue;
     }
     const bodyStart = start + match[0].length;
-    const rawEnd = scanPathBodyEnd(text, bodyStart);
-    const end = trimTrailingDescription(text, start, rawEnd);
+    const end = scanPathBodyEnd(text, bodyStart);
     if (end <= bodyStart) {
       match = RE_PATH_START.exec(text);
       continue;
