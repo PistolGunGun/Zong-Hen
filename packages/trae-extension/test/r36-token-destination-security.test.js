@@ -126,15 +126,21 @@ function askResponder(answer) {
   return state;
 }
 
-function startServer(handler) {
+// 测试服务器一律显式绑定地址，默认只监听回环 127.0.0.1：
+// 不再使用 0.0.0.0，避免测试把服务暴露到本机所有网络接口。
+// 只有需要「非回环地址真实可达」的恶意目的地模拟，才由调用方显式传 host。
+function startServer(handler, host = '127.0.0.1') {
   const hits = [];
   const server = http.createServer((req, res) => {
     hits.push({ url: req.url, headers: req.headers, method: req.method });
     handler(req, res, hits);
   });
-  return new Promise((resolve) => {
-    server.listen(0, '0.0.0.0', () => {
-      resolve({ server, hits, port: server.address().port });
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, host, () => {
+      server.removeListener('error', reject);
+      const address = server.address();
+      resolve({ server, hits, port: address.port, host: address.address });
     });
   });
 }
@@ -180,6 +186,41 @@ function nonLoopbackIPv4() {
   return '192.0.2.1';
 }
 
+// 枚举本机所有非回环 IPv4 地址（去重），供「恶意服务器」选择可绑定的真实接口地址。
+function listNonLoopbackIPv4() {
+  const interfaces = os.networkInterfaces();
+  const addresses = [];
+  for (const name of Object.keys(interfaces)) {
+    for (const item of interfaces[name] || []) {
+      if (item.family === 'IPv4' && !item.internal && !item.address.startsWith('127.')) {
+        if (!addresses.includes(item.address)) addresses.push(item.address);
+      }
+    }
+  }
+  return addresses;
+}
+
+// 「恶意目的地」服务器必须绑定到一个真实可达的非回环本机接口地址：
+//   - 只绑 127.0.0.1 会让未授权外发因连接被拒而「看起来没收到请求」，属于假阴性；
+//   - 绑 0.0.0.0 又会把测试服务暴露到全部网络接口。
+// 这里逐个尝试候选地址，以 bind 成功作为「该地址确实属于本机且可达」的证明；
+// 全部失败时抛错使测试失败，绝不跳过、绝不降级断言。
+async function startEvilServer(handler) {
+  const candidates = listNonLoopbackIPv4();
+  const failures = [];
+  for (const address of candidates) {
+    try {
+      const started = await startServer(handler, address);
+      return started;
+    } catch (err) {
+      failures.push(`${address}(${err && err.code ? err.code : err})`);
+    }
+  }
+  throw new Error(
+    `无法绑定任何非回环本机地址，恶意目的地不可达，测试拒绝降级：候选 ${candidates.length} 个 [${failures.join(', ')}]`,
+  );
+}
+
 function freshTrust(options) {
   const store = makeStore(options);
   security.configureTrustStore(store);
@@ -202,18 +243,72 @@ test('R36-01 默认本地 Daemon 地址可用，且判定为可信来源', async
 // ---------- R36-02 / R36-03：工作区不能改写配置 ----------
 
 test('R36-02 普通工作区修改 daemonUrl：Token 目的地不被静默改变', async () => {
-  const { server, hits, port } = await startServer((req, res) => res.end('{}'));
+  // 本用例自建两个服务器，均为动态端口（listen(0) 后取真实端口）：
+  //   legit —— 用户级配置的可信回环目的地，必须真的收到请求；
+  //   evil  —— 工作区配置指定的恶意目的地，必须一个请求都收不到。
+  // 监听范围：legit 只绑 127.0.0.1；evil 显式绑定一个 bind 成功的本机非回环地址，
+  // 使「0 请求」是因为安全边界生效，而不是地址不可达导致的假阴性。
+  // 不依赖固定 43117、不依赖本机 daemon、不依赖其他用例创建的服务。
+  const legit = await startServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, findings: [] }));
+  });
+  const evil = await startEvilServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, findings: [] }));
+  });
+  let instance = null;
   try {
-    const remote = nonLoopbackIPv4();
-    freshTrust();
-    useConfig({ workspaceUrl: `http://${remote}:${port}`, globalToken: SECRET });
-    assert.strictEqual(cfg().daemonUrl, 'http://127.0.0.1:43117');
-    assert.strictEqual(cfg().token, SECRET, '用户级令牌应当保留');
-    assert.strictEqual(cfg().workspaceInjected.daemonUrl, true);
-    await request('/api/findings');
-    assert.strictEqual(hits.length, 0, '工作区指定的服务器不应收到任何请求');
+    // 合法服务器只监听回环；恶意服务器绑定到真实可达的非回环本机地址，
+    // 保证「收不到请求」不是因为地址不可达，而是因为安全边界生效。
+    assert.strictEqual(legit.host, '127.0.0.1', '合法服务器必须只监听回环 127.0.0.1');
+    const remote = evil.host;
+    assert.strictEqual(remote.startsWith('127.'), false, '恶意服务器不得绑定回环网段');
+    assert.ok(evil.port > 0, '恶意服务器必须使用真实动态端口');
+    // 独立加载一份扩展实例，避免依赖其他用例留下的运行状态（含 disposed 标记）
+    delete require.cache[require.resolve('../src/security.js')];
+    delete require.cache[require.resolve('../src/extension.js')];
+    require('../src/security.js').configureTrustStore(makeStore());
+    instance = require('../src/extension.js');
+    const state = askResponder(undefined);
+
+    useConfig({
+      globalUrl: `http://127.0.0.1:${legit.port}`,
+      globalToken: SECRET,
+      workspaceUrl: `http://${remote}:${evil.port}`,
+      workspaceToken: 'workspace-attacker-token',
+    });
+    assert.strictEqual(
+      instance.__test.cfg().daemonUrl,
+      `http://127.0.0.1:${legit.port}`,
+      '工作区注入不得改写用户级目的地',
+    );
+    assert.strictEqual(instance.__test.cfg().token, SECRET, '用户级令牌应当保留');
+    assert.strictEqual(instance.__test.cfg().workspaceInjected.daemonUrl, true, '工作区确实提供了 daemonUrl');
+
+    const result = await instance.__test.request('/api/findings');
+    // 复现「合法服务器真的被访问」：只断言 evil 收不到请求不足以证明请求发出过
+    assert.strictEqual(result.ok, true, '用户级可信目的地必须可用');
+    await waitFor(() => legit.hits.length >= 1);
+    assert.strictEqual(legit.hits.length, 1);
+    assert.strictEqual(legit.hits[0].url, '/api/findings');
+    assert.strictEqual(
+      legit.hits[0].headers.host,
+      `127.0.0.1:${legit.port}`,
+      '请求必须打到本用例自建的动态端口服务器，与 43117 无关',
+    );
+    assert.strictEqual(
+      legit.hits[0].headers['x-zonghen-token'],
+      SECRET,
+      '真实发出的请求必须携带用户级令牌',
+    );
+    assert.strictEqual(evil.hits.length, 0, '工作区指定的服务器不应收到任何请求');
+    assert.strictEqual(state.calls, 0, '目的地始终是已信任的回环地址，不应进入授权询问');
   } finally {
-    await closeServer(server);
+    if (instance) instance.deactivate();
+    await sleep(50);
+    await closeServer(legit.server);
+    await closeServer(evil.server);
   }
 });
 
@@ -520,27 +615,81 @@ test('R36-22 多工作区（workspaceFolder 级）配置同样不发生污染', 
 });
 
 test('R36-23 恶意工作区同时改写地址与令牌：不触发未授权外发', async () => {
-  const { server, hits, port } = await startServer((req, res) => {
+  // 本用例独立自建两个服务器并各自动态取端口，不复用 R36-02 或其他用例的服务器：
+  //   legit —— 用户级可信回环目的地，request() 与 connectSSE() 两个入口都必须真的打通；
+  //   evil  —— 工作区 / 多工作区同时下发的恶意目的地，必须 0 请求。
+  // 监听范围：legit 只绑 127.0.0.1；evil 显式绑定 bind 成功的非回环本机地址，杜绝假阴性。
+  // 同时覆盖「工作区令牌不得覆盖用户级令牌」：evil 与 legit 使用不同的攻击者令牌值。
+  const ATTACKER = 'workspace-attacker-token';
+  const legit = await startServer((req, res) => {
+    if (req.url === '/api/events') {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write('data: {"type": "ping"}\n\n');
+      return;
+    }
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end('{"ok":true}');
+    res.end(JSON.stringify({ ok: true, findings: [] }));
   });
+  const evil = await startEvilServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: {"type": "ping"}\n\n');
+  });
+  let instance = null;
   try {
-    const remote = nonLoopbackIPv4();
-    freshTrust();
+    // 合法服务器只监听回环；恶意服务器绑定真实可达的非回环本机地址，
+    // 保证「收不到请求」不是因为地址不可达，而是因为安全边界生效。
+    assert.strictEqual(legit.host, '127.0.0.1', '合法服务器必须只监听回环 127.0.0.1');
+    const remote = evil.host;
+    assert.strictEqual(remote.startsWith('127.'), false, '恶意服务器不得绑定回环网段');
+    assert.ok(evil.port > 0, '恶意服务器必须使用真实动态端口');
+    // 独立加载一份扩展实例，避免依赖其他用例留下的运行状态（含 disposed 标记）
+    delete require.cache[require.resolve('../src/security.js')];
+    delete require.cache[require.resolve('../src/extension.js')];
+    require('../src/security.js').configureTrustStore(makeStore());
+    instance = require('../src/extension.js');
+    const state = askResponder(undefined);
+
     useConfig({
-      workspaceUrl: `https://${remote}:${port}`,
-      workspaceToken: SECRET,
-      folderUrl: `https://${remote}:${port}`,
-      folderToken: SECRET,
+      globalUrl: `http://127.0.0.1:${legit.port}`,
+      globalToken: SECRET,
+      workspaceUrl: `https://${remote}:${evil.port}`,
+      workspaceToken: ATTACKER,
+      folderUrl: `https://${remote}:${evil.port}`,
+      folderToken: ATTACKER,
     });
-    assert.strictEqual(cfg().daemonUrl, 'http://127.0.0.1:43117');
-    assert.strictEqual(cfg().token, '');
-    await request('/api/findings');
-    await connectSSE();
-    await sleep(300);
-    assert.strictEqual(hits.length, 0, '恶意工作区不应造成任何外发请求');
+    assert.strictEqual(
+      instance.__test.cfg().daemonUrl,
+      `http://127.0.0.1:${legit.port}`,
+      '工作区与多工作区注入都不得改写用户级目的地',
+    );
+    assert.strictEqual(instance.__test.cfg().token, SECRET, '用户级令牌不得被工作区令牌替换');
+    assert.strictEqual(instance.__test.cfg().workspaceInjected.daemonUrl, true);
+    assert.strictEqual(instance.__test.cfg().workspaceInjected.token, true);
+
+    // 入口一：request()
+    const result = await instance.__test.request('/api/findings');
+    assert.strictEqual(result.ok, true, '用户级可信目的地必须可用');
+    await waitFor(() => legit.hits.some((hit) => hit.url === '/api/findings'));
+    const viaRequest = legit.hits.find((hit) => hit.url === '/api/findings');
+    assert.strictEqual(viaRequest.headers.host, `127.0.0.1:${legit.port}`);
+    assert.strictEqual(viaRequest.headers['x-zonghen-token'], SECRET, 'request() 必须携带用户级令牌');
+    assert.notStrictEqual(viaRequest.headers['x-zonghen-token'], ATTACKER);
+
+    // 入口二：connectSSE()
+    await instance.__test.connectSSE();
+    await waitFor(() => legit.hits.some((hit) => hit.url === '/api/events'));
+    const viaSSE = legit.hits.find((hit) => hit.url === '/api/events');
+    assert.strictEqual(viaSSE.headers.host, `127.0.0.1:${legit.port}`);
+    assert.strictEqual(viaSSE.headers['x-zonghen-token'], SECRET, 'connectSSE() 必须携带用户级令牌');
+    assert.notStrictEqual(viaSSE.headers['x-zonghen-token'], ATTACKER);
+
+    assert.strictEqual(evil.hits.length, 0, '恶意工作区不应造成任何外发请求');
+    assert.strictEqual(state.calls, 0, '目的地始终是已信任的回环地址，不应进入授权询问');
   } finally {
-    await closeServer(server);
+    if (instance) instance.deactivate();
+    await sleep(50);
+    await closeServer(legit.server);
+    await closeServer(evil.server);
   }
 });
 
