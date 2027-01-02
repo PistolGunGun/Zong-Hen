@@ -72,7 +72,8 @@ jobs:
       # 只认真实 TAP 汇总：31 项全部 pass，0 fail / 0 skip / 0 todo / 0 cancelled 才算通过。
       # SKIP 不计入 PASS；报告缺失等同于失败，不存在“看不见但绿”。
       - name: Verify R36 test report
-        run: node -e "const fs=require('fs');const NL=String.fromCharCode(10);const p='ci-artifacts/logs/r36-tap.log';if(!fs.existsSync(p)){console.error('R36 TAP report missing: '+p);process.exit(1)}const t=fs.readFileSync(p,'utf8').split(NL).map(function(l){return l.trim()});const v=function(k){for(const l of t){if(l.indexOf('# '+k+' ')===0){return parseInt(l.slice(k.length+3),10)}}return -1};const r={tests:v('tests'),pass:v('pass'),fail:v('fail'),skipped:v('skipped'),todo:v('todo'),cancelled:v('cancelled')};console.log('R36 TAP summary: '+JSON.stringify(r));const bad=r.tests!==31||r.pass!==31||r.fail!==0||r.skipped!==0||r.todo!==0||r.cancelled!==0;if(bad){console.error('R36 acceptance check failed: expected tests=31 pass=31 fail=0 skipped=0 todo=0 cancelled=0');process.exit(1)}console.log('R36 acceptance check: PASS')"
+        run: |
+          node -e "const fs=require('fs');const NL=String.fromCharCode(10);const p='ci-artifacts/logs/r36-tap.log';if(!fs.existsSync(p)){console.error('R36 TAP report missing: '+p);process.exit(1)}const t=fs.readFileSync(p,'utf8').split(NL).map(function(l){return l.trim()});const v=function(k){for(const l of t){if(l.indexOf('# '+k+' ')===0){return parseInt(l.slice(k.length+3),10)}}return -1};const r={tests:v('tests'),pass:v('pass'),fail:v('fail'),skipped:v('skipped'),todo:v('todo'),cancelled:v('cancelled')};console.log('R36 TAP summary: '+JSON.stringify(r));const bad=r.tests!==31||r.pass!==31||r.fail!==0||r.skipped!==0||r.todo!==0||r.cancelled!==0;if(bad){console.error('R36 acceptance check failed: expected tests=31 pass=31 fail=0 skipped=0 todo=0 cancelled=0');process.exit(1)}console.log('R36 acceptance check: PASS')"
 
       - name: Upload R36 test report
         if: always()
