@@ -16,6 +16,7 @@
     "selfcheck": "node packages/daemon/bin/zonghen.js selfcheck",
     "smoke": "node scripts/smoke.js",
     "test": "node --test \"packages/daemon/test/*.test.js\"",
+    "test:r36": "node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=tap --test-reporter-destination=ci-artifacts/logs/r36-tap.log packages/trae-extension/test/r36-token-destination-security.test.js",
     "verify:v02": "node scripts/verify-v02.js",
     "verify:v03": "node scripts/verify-v03.js",
     "verify:v04": "node scripts/verify-v04.js",

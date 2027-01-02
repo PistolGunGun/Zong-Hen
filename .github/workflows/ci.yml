@@ -60,6 +60,30 @@ jobs:
       - name: Lint
         run: npm run lint
 
+      # R36 专项安全测试：独立步骤，不替代 daemon 全量测试（下方 full suite 原样保留）。
+      # 两个平台都必须执行；本步骤失败即 CI 失败（无 continue-on-error、无忽略错误、无强制成功退出码）。
+      # 报告目录先建：node --test-reporter-destination 不会自动创建父目录。
+      - name: Prepare R36 report directory
+        run: node -e "require('fs').mkdirSync('ci-artifacts/logs',{recursive:true})"
+
+      - name: R36 Token Destination Security Tests
+        run: npm run test:r36
+
+      # 只认真实 TAP 汇总：31 项全部 pass，0 fail / 0 skip / 0 todo / 0 cancelled 才算通过。
+      # SKIP 不计入 PASS；报告缺失等同于失败，不存在“看不见但绿”。
+      - name: Verify R36 test report
+        run: node -e "const fs=require('fs');const NL=String.fromCharCode(10);const p='ci-artifacts/logs/r36-tap.log';if(!fs.existsSync(p)){console.error('R36 TAP report missing: '+p);process.exit(1)}const t=fs.readFileSync(p,'utf8').split(NL).map(function(l){return l.trim()});const v=function(k){for(const l of t){if(l.indexOf('# '+k+' ')===0){return parseInt(l.slice(k.length+3),10)}}return -1};const r={tests:v('tests'),pass:v('pass'),fail:v('fail'),skipped:v('skipped'),todo:v('todo'),cancelled:v('cancelled')};console.log('R36 TAP summary: '+JSON.stringify(r));const bad=r.tests!==31||r.pass!==31||r.fail!==0||r.skipped!==0||r.todo!==0||r.cancelled!==0;if(bad){console.error('R36 acceptance check failed: expected tests=31 pass=31 fail=0 skipped=0 todo=0 cancelled=0');process.exit(1)}console.log('R36 acceptance check: PASS')"
+
+      - name: Upload R36 test report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: r36-report-${{ matrix.os }}-node${{ matrix.node }}
+          path: |
+            ci-artifacts/logs/r36-tap.log
+          if-no-files-found: warn
+          retention-days: 14
+
       # 逐文件独立进程运行（等价全量），退出码与统计来自真实 TAP 输出，
       # 任一文件失败或报告不完整即非零退出；两个平台使用同一脚本与同一范围。
       - name: Test (full suite)
