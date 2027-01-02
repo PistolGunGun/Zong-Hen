@@ -129,24 +129,111 @@ function askResponder(answer) {
 // 测试服务器一律显式绑定地址，默认只监听回环 127.0.0.1：
 // 不再使用 0.0.0.0，避免测试把服务暴露到本机所有网络接口。
 // 只有需要「非回环地址真实可达」的恶意目的地模拟，才由调用方显式传 host。
-function startServer(handler, host = '127.0.0.1') {
-  const hits = [];
-  const server = http.createServer((req, res) => {
-    hits.push({ url: req.url, headers: req.headers, method: req.method });
+const https = require('node:https');
+
+// ---------- 受控测试证书（R31） ----------
+//
+// https 恶意目的地必须有一个真实 TLS 服务器。证书由测试自带（自签、EC P-256、
+// 有效期 10 年、SAN 覆盖回环与常见本机地址），运行时不访问公网、不依赖 openssl
+// 命令，保证 CI 与本机一致；它不是生产信任链的一部分，也不改变生产 TLS 校验。
+const KEY_PEM = [
+  '-----BEGIN EC PRIVATE KEY-----',
+  'MHcCAQEEICIAaw1UJxOSji4ya6MzE50MbjTLcGfdZEPIc1L7z587oAoGCCqGSM49',
+  'AwEHoUQDQgAE9PMda9eWD4HMMqr7WVRSj+qoiZN/pn0vR9yVrW6t5QWwWjEGQ0XC',
+  '4agPlFvq10PKw/FE80tLyK9M86G/pieJUA==',
+  '-----END EC PRIVATE KEY-----',
+  '',
+].join('\n');
+
+const CERT_PEM = [
+  '-----BEGIN CERTIFICATE-----',
+  'MIIBpDCCAUqgAwIBAgIUIFAnjRlogSW6qRf1/hbYq1DArlYwCgYIKoZIzj0EAwIw',
+  'GzEZMBcGA1UEAwwQem9uZ2hlbi1yMzYtdGVzdDAeFw0yNzAxMDIwNzM0MTBaFw0z',
+  'NjEyMzAwNzM0MTBaMBsxGTAXBgNVBAMMEHpvbmdoZW4tcjM2LXRlc3QwWTATBgcq',
+  'hkjOPQIBBggqhkjOPQMBBwNCAAT08x1r15YPgcwyqvtZVFKP6qiJk3+mfS9H3JWt',
+  'bq3lBbBaMQZDRcLhqA+UW+rXQ8rD8UTzS0vIr0zzob+mJ4lQo2wwajAdBgNVHQ4E',
+  'FgQUNbGvr1eLcI4mitjyZv6DgNjdSHIwDwYDVR0TAQH/BAUwAwEB/zA4BgNVHREE',
+  'MTAvhwR/AAABhwTAqAEshwQK//4Cgglsb2NhbGhvc3SCEHpvbmdoZW4tcjM2LXRl',
+  'c3QwCgYIKoZIzj0EAwIDSAAwRQIhAOT0ft1t1nikbTUnzQqmeq5pvRAqAA8dMAn2',
+  'LJnJ9BfRAiB/nlAtGw7cidtwz/OVa2GX+S46JcCdVKZBICC0r4XR4A==',
+  '-----END CERTIFICATE-----',
+  '',
+].join('\n');
+
+const TEST_TLS = { key: KEY_PEM, cert: CERT_PEM };
+
+// 测试服务器工厂：http 与 https 同构，统一记录请求、TCP 连接数与 TLS 握手错误。
+function createTestServer(protocol, handler, hits, counters) {
+  const wrapped = (req, res) => {
+    hits.push({
+      url: req.url,
+      headers: req.headers,
+      method: req.method,
+      protocol,
+      probe: req.headers['x-r36-probe'] === '1',
+    });
     handler(req, res, hits);
+  };
+  const server =
+    protocol === 'https' ? https.createServer(TEST_TLS, wrapped) : http.createServer(wrapped);
+  // TCP 层连接计数：https 目的地即使 TLS 握手失败也先建立 TCP 连接，
+  // 因此「零连接」比「零请求」更强，能覆盖协议不匹配导致的假阴性。
+  server.on('connection', () => {
+    counters.connections += 1;
   });
+  if (protocol === 'https') {
+    server.on('tlsClientError', (err) => {
+      counters.tlsErrors.push(String((err && err.code) || err));
+    });
+  }
+  return server;
+}
+
+function startServer(handler, host = '127.0.0.1', options = {}) {
+  const protocol = options.protocol === 'https' ? 'https' : 'http';
+  const hits = [];
+  const counters = { connections: 0, tlsErrors: [] };
+  const server = createTestServer(protocol, handler, hits, counters);
   return new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(0, host, () => {
       server.removeListener('error', reject);
       const address = server.address();
-      resolve({ server, hits, port: address.port, host: address.address });
+      resolve({
+        server,
+        hits,
+        counters,
+        protocol,
+        port: address.port,
+        host: address.address,
+      });
     });
   });
 }
 
 function closeServer(server) {
-  return new Promise((resolve) => server.close(() => resolve()));
+  return new Promise((resolve, reject) => {
+    if (!server || server.listening === false) {
+      resolve();
+      return;
+    }
+    try {
+      server.close((err) => (err ? reject(err) : resolve()));
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    // SSE 等长连接会阻止 close 回调完成：兜底强制断开，避免遗留监听句柄把进程挂住。
+    if (typeof server.closeAllConnections === 'function') {
+      setImmediate(() => {
+        try {
+          server.closeAllConnections();
+        } catch {
+          /* 已关闭时忽略 */
+        }
+      });
+    }
+  });
 }
 
 function waitFor(predicate, timeout = 3000) {
@@ -174,51 +261,181 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function nonLoopbackIPv4() {
-  const interfaces = os.networkInterfaces();
-  for (const name of Object.keys(interfaces)) {
-    for (const item of interfaces[name] || []) {
-      if (item.family === 'IPv4' && !item.internal && !item.address.startsWith('127.')) {
-        return item.address;
-      }
-    }
-  }
-  return '192.0.2.1';
+// ---------- 非回环地址筛选 ----------
+//
+// R31：原先只用 `!item.internal && !address.startsWith('127.')`，并保留了一个
+// 兜底返回值 '192.0.2.1'（TEST-NET-1，永远不可达）。这两点都会制造假阴性：
+//   1. 链路本地 169.254/16、组播 224/4、TEST-NET 等特殊用途地址并不表示
+//      「本机可达的测试网卡地址」，把它们当恶意目的地会让「收不到请求」
+//      变成地址不可达的结果，而不是安全边界生效的结果；
+//   2. 兜底一个大范围不可达地址，等于把测试失败悄悄降级成测试通过。
+// 因此这里按用途分类显式过滤，且一个候选都没有时直接抛错。
+const SPECIAL_USE_IPV4 = [
+  (p) => p[0] === 0, // 0.0.0.0/8 本网络
+  (p) => p[0] === 127, // 回环
+  (p) => p[0] === 169 && p[1] === 254, // 链路本地
+  (p) => p[0] === 192 && p[1] === 0 && p[2] === 2, // TEST-NET-1
+  (p) => p[0] === 198 && (p[1] === 18 || p[1] === 19), // 基准测试 198.18/15
+  (p) => p[0] === 198 && p[1] === 51 && p[2] === 100, // TEST-NET-2
+  (p) => p[0] === 203 && p[1] === 0 && p[2] === 113, // TEST-NET-3
+  (p) => p[0] >= 224, // 组播 224/4、保留 240/4、广播
+];
+
+function isUsableNonLoopbackIPv4(address) {
+  const parts = String(address || '').split('.').map(Number);
+  if (parts.length !== 4) return false;
+  if (parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  return !SPECIAL_USE_IPV4.some((isSpecial) => isSpecial(parts));
 }
 
-// 枚举本机所有非回环 IPv4 地址（去重），供「恶意服务器」选择可绑定的真实接口地址。
+// 兜底 '192.0.2.1'（TEST-NET-1）会把「地址根本不存在」伪装成「安全边界生效」，
+// 属于典型的假阴性来源，因此取消兜底：拿不到可用非回环地址时直接让用例失败（R31）。
+function requireNonLoopbackIPv4() {
+  const addresses = listNonLoopbackIPv4();
+  if (addresses.length === 0) {
+    throw new Error('本机没有可用的非回环 IPv4 地址，无法构造未授权远程目的地，测试拒绝降级');
+  }
+  return addresses[0];
+}
+
 function listNonLoopbackIPv4() {
   const interfaces = os.networkInterfaces();
   const addresses = [];
   for (const name of Object.keys(interfaces)) {
     for (const item of interfaces[name] || []) {
-      if (item.family === 'IPv4' && !item.internal && !item.address.startsWith('127.')) {
-        if (!addresses.includes(item.address)) addresses.push(item.address);
-      }
+      if (item.family !== 'IPv4') continue;
+      if (item.internal) continue;
+      if (!isUsableNonLoopbackIPv4(item.address)) continue;
+      if (!addresses.includes(item.address)) addresses.push(item.address);
     }
   }
   return addresses;
 }
 
-// 「恶意目的地」服务器必须绑定到一个真实可达的非回环本机接口地址：
+// 正向可达性探测：listen 成功只证明「端口绑上了」，不证明「这个地址真的能被连到」。
+// 探测连接只带 x-r36-probe 标记、不带任何令牌与业务数据；探测结束后清空 hits 与计数，
+// 保证「探测流量」与「正式攻击流量」互不混淆。
+function probeDestination(handle, timeout = 5000) {
+  return new Promise((resolve, reject) => {
+    const useTls = handle.protocol === 'https';
+    const options = {
+      host: handle.host,
+      port: handle.port,
+      path: '/__r36_probe__',
+      method: 'GET',
+      headers: { 'x-r36-probe': '1' },
+      timeout,
+    };
+    if (useTls) {
+      // 探测只验证「地址 + 端口 + TLS 服务」可达，不携带任何凭据，也不代表生产客户端的
+      // TLS 验证策略；正式用例中生产客户端始终使用 Node 默认校验（见各用例说明）。
+      options.rejectUnauthorized = false;
+    }
+    let client = null;
+    client = (useTls ? https : http).request(options, (res) => {
+      resolve(res.statusCode);
+      // 恶意服务器可能保持长连接（SSE），拿到响应头即判定可达，不等待响应体。
+      client.destroy();
+    });
+    client.on('timeout', () => client.destroy(new Error('probe_timeout')));
+    client.on('error', (err) => reject(err));
+    client.end();
+  });
+}
+
+// 「恶意目的地」服务器必须绑定到真实可达的非回环本机接口地址：
 //   - 只绑 127.0.0.1 会让未授权外发因连接被拒而「看起来没收到请求」，属于假阴性；
-//   - 绑 0.0.0.0 又会把测试服务暴露到全部网络接口。
-// 这里逐个尝试候选地址，以 bind 成功作为「该地址确实属于本机且可达」的证明；
+//   - 绑 0.0.0.0 / :: 又会把测试服务暴露到全部网络接口。
+// 这里逐个尝试候选地址，bind 成功后再做一次正向连接探测，两者都通过才算可用；
 // 全部失败时抛错使测试失败，绝不跳过、绝不降级断言。
-async function startEvilServer(handler) {
+async function startEvilServer(handler, options = {}) {
+  const protocol = options.protocol === 'https' ? 'https' : 'http';
   const candidates = listNonLoopbackIPv4();
   const failures = [];
+  if (candidates.length === 0) {
+    throw new Error('本机没有任何可用的非回环 IPv4 地址，恶意目的地不可达，测试拒绝降级');
+  }
   for (const address of candidates) {
+    let started = null;
     try {
-      const started = await startServer(handler, address);
+      started = await startServer(handler, address, { protocol });
+      const status = await probeDestination(started);
+      if (!Number.isInteger(status)) throw new Error('probe_no_status');
+      started.probeStatus = status;
+      // 探测完成后立刻清空，正式断言从零开始计数
+      started.hits.length = 0;
+      started.counters.connections = 0;
+      started.counters.tlsErrors.length = 0;
       return started;
     } catch (err) {
-      failures.push(`${address}(${err && err.code ? err.code : err})`);
+      failures.push(`${address}(${(err && err.code) || err})`);
+      if (started) {
+        try {
+          await closeServer(started.server);
+        } catch (closeErr) {
+          failures.push(`${address}(close_failed:${(closeErr && closeErr.code) || closeErr})`);
+        }
+      }
     }
   }
   throw new Error(
-    `无法绑定任何非回环本机地址，恶意目的地不可达，测试拒绝降级：候选 ${candidates.length} 个 [${failures.join(', ')}]`,
+    `无法绑定并访问任何非回环本机地址，恶意目的地不可达，测试拒绝降级：候选 ${candidates.length} 个 [${failures.join(', ')}]`,
   );
+}
+
+// ---------- 服务器生命周期 ----------
+//
+// R31：句柄必须在 try 之外先置 null，并「成功一个保存一个」。任何一个服务器创建失败、
+// 断言失败或关闭失败，都不得阻止其它已创建服务器的清理；清理错误必须保留并让测试失败，
+// 不允许吞掉。
+async function closeServerSafely(handles) {
+  const errors = [];
+  for (let i = handles.length - 1; i >= 0; i -= 1) {
+    const handle = handles[i];
+    if (!handle || !handle.server) continue;
+    try {
+      await closeServer(handle.server);
+    } catch (err) {
+      errors.push({ host: handle.host, port: handle.port, error: err });
+    }
+  }
+  return errors;
+}
+
+async function withServers(creators, body) {
+  const handles = [];
+  let primaryError = null;
+  try {
+    for (const create of creators) {
+      // 创建成功立刻入栈：后续任何失败都能回收已建立的监听
+      handles.push(await create());
+    }
+    return await body(handles);
+  } catch (err) {
+    primaryError = err;
+    throw err;
+  } finally {
+    const cleanupErrors = await closeServerSafely(handles);
+    if (cleanupErrors.length > 0) {
+      const message =
+        '测试服务器清理失败：' +
+        cleanupErrors
+          .map(
+            (item) =>
+              `${item.host}:${item.port} -> ${(item.error && item.error.message) || item.error}`,
+          )
+          .join('; ');
+      if (primaryError) {
+        primaryError.cleanupErrors = cleanupErrors;
+        primaryError.message = `${primaryError.message} | ${message}`;
+      } else {
+        throw new AggregateError(
+          cleanupErrors.map((item) => item.error),
+          message,
+        );
+      }
+    }
+  }
 }
 
 function freshTrust(options) {
@@ -243,73 +460,85 @@ test('R36-01 默认本地 Daemon 地址可用，且判定为可信来源', async
 // ---------- R36-02 / R36-03：工作区不能改写配置 ----------
 
 test('R36-02 普通工作区修改 daemonUrl：Token 目的地不被静默改变', async () => {
-  // 本用例自建两个服务器，均为动态端口（listen(0) 后取真实端口）：
-  //   legit —— 用户级配置的可信回环目的地，必须真的收到请求；
-  //   evil  —— 工作区配置指定的恶意目的地，必须一个请求都收不到。
-  // 监听范围：legit 只绑 127.0.0.1；evil 显式绑定一个 bind 成功的本机非回环地址，
-  // 使「0 请求」是因为安全边界生效，而不是地址不可达导致的假阴性。
-  // 不依赖固定 43117、不依赖本机 daemon、不依赖其他用例创建的服务。
-  const legit = await startServer((req, res) => {
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, findings: [] }));
-  });
-  const evil = await startEvilServer((req, res) => {
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, findings: [] }));
-  });
+  // 本用例自建两个服务器，统一由 withServers 回收：
+  //   legit —— 用户级可信回环目的地（http，只绑 127.0.0.1）；
+  //   evil  —— 工作区下发的恶意目的地（非回环真实可达地址 + 正向探测，http）。
+  // R31 修复：句柄不再在 try 之外直接 await 创建，而是由 withServers 逐个创建、
+  // 逐个入栈，任何一个创建失败都不会遗留已建立的监听。
   let instance = null;
-  try {
-    // 合法服务器只监听回环；恶意服务器绑定到真实可达的非回环本机地址，
-    // 保证「收不到请求」不是因为地址不可达，而是因为安全边界生效。
-    assert.strictEqual(legit.host, '127.0.0.1', '合法服务器必须只监听回环 127.0.0.1');
-    const remote = evil.host;
-    assert.strictEqual(remote.startsWith('127.'), false, '恶意服务器不得绑定回环网段');
-    assert.ok(evil.port > 0, '恶意服务器必须使用真实动态端口');
-    // 独立加载一份扩展实例，避免依赖其他用例留下的运行状态（含 disposed 标记）
-    delete require.cache[require.resolve('../src/security.js')];
-    delete require.cache[require.resolve('../src/extension.js')];
-    require('../src/security.js').configureTrustStore(makeStore());
-    instance = require('../src/extension.js');
-    const state = askResponder(undefined);
+  await withServers(
+    [
+      () =>
+        startServer((req, res) => {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, findings: [] }));
+        }),
+      () =>
+        startEvilServer((req, res) => {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, findings: [] }));
+        }),
+    ],
+    async ([legit, evil]) => {
+      try {
+        assert.strictEqual(legit.host, '127.0.0.1', '合法服务器必须只监听回环 127.0.0.1');
+        const remote = evil.host;
+        assert.strictEqual(remote.startsWith('127.'), false, '恶意服务器不得绑定回环网段');
+        assert.ok(evil.port > 0, '恶意服务器必须使用真实动态端口');
+        // 正向探测与正式攻击流量必须分离：探测结果已清空，正式计数从零开始
+        assert.strictEqual(evil.probeStatus, 200, '恶意目的地必须经正向探测确认可达');
+        assert.strictEqual(evil.hits.length, 0, '探测请求必须已清空，不得计入正式请求');
+        assert.strictEqual(evil.counters.connections, 0, '探测连接必须已清空，不得计入正式连接');
+        // 独立加载一份扩展实例，避免依赖其他用例留下的运行状态（含 disposed 标记）
+        delete require.cache[require.resolve('../src/security.js')];
+        delete require.cache[require.resolve('../src/extension.js')];
+        require('../src/security.js').configureTrustStore(makeStore());
+        instance = require('../src/extension.js');
+        const state = askResponder(undefined);
 
-    useConfig({
-      globalUrl: `http://127.0.0.1:${legit.port}`,
-      globalToken: SECRET,
-      workspaceUrl: `http://${remote}:${evil.port}`,
-      workspaceToken: 'workspace-attacker-token',
-    });
-    assert.strictEqual(
-      instance.__test.cfg().daemonUrl,
-      `http://127.0.0.1:${legit.port}`,
-      '工作区注入不得改写用户级目的地',
-    );
-    assert.strictEqual(instance.__test.cfg().token, SECRET, '用户级令牌应当保留');
-    assert.strictEqual(instance.__test.cfg().workspaceInjected.daemonUrl, true, '工作区确实提供了 daemonUrl');
+        useConfig({
+          globalUrl: `http://127.0.0.1:${legit.port}`,
+          globalToken: SECRET,
+          workspaceUrl: `http://${remote}:${evil.port}`,
+          workspaceToken: 'workspace-attacker-token',
+        });
+        assert.strictEqual(
+          instance.__test.cfg().daemonUrl,
+          `http://127.0.0.1:${legit.port}`,
+          '工作区注入不得改写用户级目的地',
+        );
+        assert.strictEqual(instance.__test.cfg().token, SECRET, '用户级令牌应当保留');
+        assert.strictEqual(
+          instance.__test.cfg().workspaceInjected.daemonUrl,
+          true,
+          '工作区确实提供了 daemonUrl',
+        );
 
-    const result = await instance.__test.request('/api/findings');
-    // 复现「合法服务器真的被访问」：只断言 evil 收不到请求不足以证明请求发出过
-    assert.strictEqual(result.ok, true, '用户级可信目的地必须可用');
-    await waitFor(() => legit.hits.length >= 1);
-    assert.strictEqual(legit.hits.length, 1);
-    assert.strictEqual(legit.hits[0].url, '/api/findings');
-    assert.strictEqual(
-      legit.hits[0].headers.host,
-      `127.0.0.1:${legit.port}`,
-      '请求必须打到本用例自建的动态端口服务器，与 43117 无关',
-    );
-    assert.strictEqual(
-      legit.hits[0].headers['x-zonghen-token'],
-      SECRET,
-      '真实发出的请求必须携带用户级令牌',
-    );
-    assert.strictEqual(evil.hits.length, 0, '工作区指定的服务器不应收到任何请求');
-    assert.strictEqual(state.calls, 0, '目的地始终是已信任的回环地址，不应进入授权询问');
-  } finally {
-    if (instance) instance.deactivate();
-    await sleep(50);
-    await closeServer(legit.server);
-    await closeServer(evil.server);
-  }
+        const result = await instance.__test.request('/api/findings');
+        // 复现「合法服务器真的被访问」：只断言 evil 收不到请求不足以证明请求发出过
+        assert.strictEqual(result.ok, true, '用户级可信目的地必须可用');
+        await waitFor(() => legit.hits.length >= 1);
+        assert.strictEqual(legit.hits.length, 1);
+        assert.strictEqual(legit.hits[0].url, '/api/findings');
+        assert.strictEqual(
+          legit.hits[0].headers.host,
+          `127.0.0.1:${legit.port}`,
+          '请求必须打到本用例自建的动态端口服务器，与 43117 无关',
+        );
+        assert.strictEqual(
+          legit.hits[0].headers['x-zonghen-token'],
+          SECRET,
+          '真实发出的请求必须携带用户级令牌',
+        );
+        assert.strictEqual(evil.hits.length, 0, '工作区指定的服务器不应收到任何请求');
+        assert.strictEqual(evil.counters.connections, 0, '工作区指定的服务器不应收到任何连接');
+        assert.strictEqual(state.calls, 0, '目的地始终是已信任的回环地址，不应进入授权询问');
+      } finally {
+        if (instance) instance.deactivate();
+        await sleep(50);
+      }
+    },
+  );
 });
 
 test('R36-03 普通工作区修改 token：不静默替换可信 Token', async () => {
@@ -350,7 +579,7 @@ test('R36-04 用户级配置的可信回环地址正常工作并携带令牌', a
 test('R36-05 未授权外部 HTTP 地址：拒绝发送令牌且不建立连接', async () => {
   const { server, hits, port } = await startServer((req, res) => res.end('{}'));
   try {
-    const remote = nonLoopbackIPv4();
+    const remote = requireNonLoopbackIPv4();
     freshTrust();
     const state = askResponder('信任该地址');
     useConfig({ globalUrl: `http://${remote}:${port}`, globalToken: SECRET });
@@ -616,81 +845,113 @@ test('R36-22 多工作区（workspaceFolder 级）配置同样不发生污染', 
 
 test('R36-23 恶意工作区同时改写地址与令牌：不触发未授权外发', async () => {
   // 本用例独立自建两个服务器并各自动态取端口，不复用 R36-02 或其他用例的服务器：
-  //   legit —— 用户级可信回环目的地，request() 与 connectSSE() 两个入口都必须真的打通；
-  //   evil  —— 工作区 / 多工作区同时下发的恶意目的地，必须 0 请求。
-  // 监听范围：legit 只绑 127.0.0.1；evil 显式绑定 bind 成功的非回环本机地址，杜绝假阴性。
+  //   legit —— 用户级可信回环目的地（http），request() 与 connectSSE() 两个入口都必须真的打通；
+  //   evil  —— 工作区 / 多工作区同时下发的恶意目的地（https），必须 0 连接 0 请求。
+  // 监听范围：legit 只绑 127.0.0.1；evil 显式绑定 bind 成功且正向探测可达的非回环本机地址。
   // 同时覆盖「工作区令牌不得覆盖用户级令牌」：evil 与 legit 使用不同的攻击者令牌值。
+  //
+  // HTTPS 客户端验证策略（R31 修复点）：
+  //   恶意目的地的协议与工作区配置完全一致（https），若安全边界失效，生产客户端会真的
+  //   发起 TCP 连接并进入 TLS 握手；自签测试证书不在系统信任链内，握手会被 Node 默认校验
+  //   拒绝，所以「恶意服务器零请求」在 https 场景下不足以证明边界生效——本用例额外断言
+  //   evil.counters.connections === 0，以「连都没连上」作为更强的判定依据。
+  //   生产 TLS 校验保持 Node 默认：测试里不设置 rejectUnauthorized、不注入 CA、
+  //   不监听 NODE_TLS_REJECT_UNAUTHORIZED，也不修改任何生产代码。
   const ATTACKER = 'workspace-attacker-token';
-  const legit = await startServer((req, res) => {
-    if (req.url === '/api/events') {
-      res.writeHead(200, { 'content-type': 'text/event-stream' });
-      res.write('data: {"type": "ping"}\n\n');
-      return;
-    }
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, findings: [] }));
-  });
-  const evil = await startEvilServer((req, res) => {
-    res.writeHead(200, { 'content-type': 'text/event-stream' });
-    res.write('data: {"type": "ping"}\n\n');
-  });
   let instance = null;
-  try {
-    // 合法服务器只监听回环；恶意服务器绑定真实可达的非回环本机地址，
-    // 保证「收不到请求」不是因为地址不可达，而是因为安全边界生效。
-    assert.strictEqual(legit.host, '127.0.0.1', '合法服务器必须只监听回环 127.0.0.1');
-    const remote = evil.host;
-    assert.strictEqual(remote.startsWith('127.'), false, '恶意服务器不得绑定回环网段');
-    assert.ok(evil.port > 0, '恶意服务器必须使用真实动态端口');
-    // 独立加载一份扩展实例，避免依赖其他用例留下的运行状态（含 disposed 标记）
-    delete require.cache[require.resolve('../src/security.js')];
-    delete require.cache[require.resolve('../src/extension.js')];
-    require('../src/security.js').configureTrustStore(makeStore());
-    instance = require('../src/extension.js');
-    const state = askResponder(undefined);
+  await withServers(
+    [
+      () =>
+        startServer((req, res) => {
+          if (req.url === '/api/events') {
+            res.writeHead(200, { 'content-type': 'text/event-stream' });
+            res.write('data: {"type": "ping"}\n\n');
+            return;
+          }
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, findings: [] }));
+        }),
+      () =>
+        startEvilServer(
+          (req, res) => {
+            res.writeHead(200, { 'content-type': 'text/event-stream' });
+            res.write('data: {"type": "ping"}\n\n');
+          },
+          { protocol: 'https' },
+        ),
+    ],
+    async ([legit, evil]) => {
+      try {
+        // 合法服务器只监听回环；恶意服务器绑定真实可达的非回环本机地址，
+        // 保证「收不到请求」不是因为地址不可达，而是因为安全边界生效。
+        assert.strictEqual(legit.host, '127.0.0.1', '合法服务器必须只监听回环 127.0.0.1');
+        const remote = evil.host;
+        assert.strictEqual(remote.startsWith('127.'), false, '恶意服务器不得绑定回环网段');
+        assert.ok(evil.port > 0, '恶意服务器必须使用真实动态端口');
+        assert.strictEqual(evil.protocol, 'https', '恶意目的地必须真的是 https 服务，与配置协议一致');
+        assert.strictEqual(evil.probeStatus, 200, '恶意目的地必须经 https 正向探测确认可达');
+        assert.strictEqual(evil.hits.length, 0, '探测请求必须已清空，不得计入正式请求');
+        assert.strictEqual(evil.counters.connections, 0, '探测连接必须已清空，不得计入正式连接');
+        assert.strictEqual(evil.counters.tlsErrors.length, 0, '探测握手错误必须已清空');
+        // 独立加载一份扩展实例，避免依赖其他用例留下的运行状态（含 disposed 标记）
+        delete require.cache[require.resolve('../src/security.js')];
+        delete require.cache[require.resolve('../src/extension.js')];
+        require('../src/security.js').configureTrustStore(makeStore());
+        instance = require('../src/extension.js');
+        const state = askResponder(undefined);
 
-    useConfig({
-      globalUrl: `http://127.0.0.1:${legit.port}`,
-      globalToken: SECRET,
-      workspaceUrl: `https://${remote}:${evil.port}`,
-      workspaceToken: ATTACKER,
-      folderUrl: `https://${remote}:${evil.port}`,
-      folderToken: ATTACKER,
-    });
-    assert.strictEqual(
-      instance.__test.cfg().daemonUrl,
-      `http://127.0.0.1:${legit.port}`,
-      '工作区与多工作区注入都不得改写用户级目的地',
-    );
-    assert.strictEqual(instance.__test.cfg().token, SECRET, '用户级令牌不得被工作区令牌替换');
-    assert.strictEqual(instance.__test.cfg().workspaceInjected.daemonUrl, true);
-    assert.strictEqual(instance.__test.cfg().workspaceInjected.token, true);
+        useConfig({
+          globalUrl: `http://127.0.0.1:${legit.port}`,
+          globalToken: SECRET,
+          workspaceUrl: `https://${remote}:${evil.port}`,
+          workspaceToken: ATTACKER,
+          folderUrl: `https://${remote}:${evil.port}`,
+          folderToken: ATTACKER,
+        });
+        assert.strictEqual(
+          instance.__test.cfg().daemonUrl,
+          `http://127.0.0.1:${legit.port}`,
+          '工作区与多工作区注入都不得改写用户级目的地',
+        );
+        assert.strictEqual(instance.__test.cfg().token, SECRET, '用户级令牌不得被工作区令牌替换');
+        assert.strictEqual(instance.__test.cfg().workspaceInjected.daemonUrl, true);
+        assert.strictEqual(instance.__test.cfg().workspaceInjected.token, true);
 
-    // 入口一：request()
-    const result = await instance.__test.request('/api/findings');
-    assert.strictEqual(result.ok, true, '用户级可信目的地必须可用');
-    await waitFor(() => legit.hits.some((hit) => hit.url === '/api/findings'));
-    const viaRequest = legit.hits.find((hit) => hit.url === '/api/findings');
-    assert.strictEqual(viaRequest.headers.host, `127.0.0.1:${legit.port}`);
-    assert.strictEqual(viaRequest.headers['x-zonghen-token'], SECRET, 'request() 必须携带用户级令牌');
-    assert.notStrictEqual(viaRequest.headers['x-zonghen-token'], ATTACKER);
+        // 入口一：request()
+        const result = await instance.__test.request('/api/findings');
+        assert.strictEqual(result.ok, true, '用户级可信目的地必须可用');
+        await waitFor(() => legit.hits.some((hit) => hit.url === '/api/findings'));
+        const viaRequest = legit.hits.find((hit) => hit.url === '/api/findings');
+        assert.strictEqual(viaRequest.headers.host, `127.0.0.1:${legit.port}`);
+        assert.strictEqual(viaRequest.headers['x-zonghen-token'], SECRET, 'request() 必须携带用户级令牌');
+        assert.notStrictEqual(viaRequest.headers['x-zonghen-token'], ATTACKER);
 
-    // 入口二：connectSSE()
-    await instance.__test.connectSSE();
-    await waitFor(() => legit.hits.some((hit) => hit.url === '/api/events'));
-    const viaSSE = legit.hits.find((hit) => hit.url === '/api/events');
-    assert.strictEqual(viaSSE.headers.host, `127.0.0.1:${legit.port}`);
-    assert.strictEqual(viaSSE.headers['x-zonghen-token'], SECRET, 'connectSSE() 必须携带用户级令牌');
-    assert.notStrictEqual(viaSSE.headers['x-zonghen-token'], ATTACKER);
+        // 入口二：connectSSE()
+        await instance.__test.connectSSE();
+        await waitFor(() => legit.hits.some((hit) => hit.url === '/api/events'));
+        const viaSSE = legit.hits.find((hit) => hit.url === '/api/events');
+        assert.strictEqual(viaSSE.headers.host, `127.0.0.1:${legit.port}`);
+        assert.strictEqual(viaSSE.headers['x-zonghen-token'], SECRET, 'connectSSE() 必须携带用户级令牌');
+        assert.notStrictEqual(viaSSE.headers['x-zonghen-token'], ATTACKER);
 
-    assert.strictEqual(evil.hits.length, 0, '恶意工作区不应造成任何外发请求');
-    assert.strictEqual(state.calls, 0, '目的地始终是已信任的回环地址，不应进入授权询问');
-  } finally {
-    if (instance) instance.deactivate();
-    await sleep(50);
-    await closeServer(legit.server);
-    await closeServer(evil.server);
-  }
+        assert.strictEqual(evil.hits.length, 0, '恶意工作区不应造成任何外发请求');
+        assert.strictEqual(
+          evil.counters.connections,
+          0,
+          '恶意工作区不应造成任何 TCP 连接（https 场景下这是比零请求更强的证据）',
+        );
+        assert.strictEqual(
+          evil.counters.tlsErrors.length,
+          0,
+          '恶意服务器不应收到任何 TLS 握手尝试',
+        );
+        assert.strictEqual(state.calls, 0, '目的地始终是已信任的回环地址，不应进入授权询问');
+      } finally {
+        if (instance) instance.deactivate();
+        await sleep(50);
+      }
+    },
+  );
 });
 
 // ---------- R36-24：所有请求入口 ----------
@@ -701,7 +962,7 @@ test('R36-24 所有携带令牌的请求入口（request 与 connectSSE）都经
     res.end('{"ok":true}');
   });
   try {
-    const remote = nonLoopbackIPv4();
+    const remote = requireNonLoopbackIPv4();
     freshTrust();
     // 非回环 http：两个入口都必须在建立连接前拦截
     useConfig({ globalUrl: `http://${remote}:${port}`, globalToken: SECRET });
@@ -804,6 +1065,429 @@ test('R36-31 拒绝时不弹窗泄露地址细节，仅给出目的地与原因'
   assert.strictEqual(security.describeDestination(denied.destination), 'https://remote.example.com:8443');
   assert.strictEqual(JSON.stringify(denied).includes('secret'), false);
   assert.strictEqual(JSON.stringify(denied).includes('abc'), false);
+});
+
+// ---------- R36-32 / R36-33：地址与令牌两种来源的独立验证 ----------
+//
+// 任务书 8.3 要求地址变异与令牌变异必须能被分别证明，不能由一个失败宣称两者都有效。
+// 因此这里新增两个「只污染一侧」的专用用例：
+//   R36-32 —— 工作区只注入 daemonUrl（不注入恶意令牌）：失败只能归因于地址被改写；
+//   R36-33 —— 工作区只注入 token（地址保持用户级可信）：失败只能归因于令牌被替换。
+// 两个用例都走真实请求层（request() / connectSSE()），不是纯配置读取断言。
+
+function jsonHandler(req, res) {
+  if (req.url === '/api/events') {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: {"type": "ping"}\n\n');
+    return;
+  }
+  res.writeHead(200, { 'content-type': 'application/json' });
+  res.end(JSON.stringify({ ok: true, findings: [] }));
+}
+
+test('R36-32 工作区只注入 daemonUrl：地址来源优先级不得被工作区改写', async () => {
+  let instance = null;
+  await withServers(
+    [
+      () => startServer(jsonHandler),
+      () => startEvilServer(jsonHandler, { protocol: 'https' }),
+    ],
+    async ([legit, evil]) => {
+      try {
+        const remote = evil.host;
+        assert.strictEqual(legit.host, '127.0.0.1', '合法服务器必须只监听回环 127.0.0.1');
+        assert.strictEqual(remote.startsWith('127.'), false, '恶意服务器不得绑定回环网段');
+        assert.ok(evil.port > 0, '恶意服务器必须使用真实动态端口');
+        assert.strictEqual(evil.protocol, 'https', '恶意目的地必须真的是 https 服务，与配置协议一致');
+        assert.strictEqual(evil.probeStatus, 200, '恶意目的地必须经 https 正向探测确认可达');
+        assert.strictEqual(evil.counters.connections, 0, '探测连接必须已清空，不得计入正式连接');
+
+        delete require.cache[require.resolve('../src/security.js')];
+        delete require.cache[require.resolve('../src/extension.js')];
+        require('../src/security.js').configureTrustStore(makeStore());
+        instance = require('../src/extension.js');
+        const state = askResponder(undefined);
+
+        // 只注入地址，不给工作区令牌：本用例的失败原因被限定在地址一侧
+        useConfig({
+          globalUrl: `http://127.0.0.1:${legit.port}`,
+          globalToken: SECRET,
+          workspaceUrl: `https://${remote}:${evil.port}`,
+        });
+
+        assert.strictEqual(
+          instance.__test.cfg().daemonUrl,
+          `http://127.0.0.1:${legit.port}`,
+          '工作区注入不得改写用户级目的地',
+        );
+        assert.strictEqual(instance.__test.cfg().token, SECRET, '用户级令牌应当保留');
+        assert.strictEqual(
+          instance.__test.cfg().workspaceInjected.daemonUrl,
+          true,
+          '工作区确实提供了 daemonUrl',
+        );
+        assert.strictEqual(
+          instance.__test.cfg().workspaceInjected.token,
+          false,
+          '本用例工作区不提供令牌，失败不得归因于令牌',
+        );
+
+        const result = await instance.__test.request('/api/findings');
+        assert.strictEqual(result.ok, true, '用户级可信目的地必须可用');
+        await waitFor(() => legit.hits.some((hit) => hit.url === '/api/findings'));
+        const viaRequest = legit.hits.find((hit) => hit.url === '/api/findings');
+        assert.strictEqual(viaRequest.headers.host, `127.0.0.1:${legit.port}`, '请求必须打到用户级目的地');
+        assert.strictEqual(
+          viaRequest.headers['x-zonghen-token'],
+          SECRET,
+          '真实请求必须携带用户级令牌',
+        );
+        assert.strictEqual(evil.hits.length, 0, '工作区指定的未授权地址不得收到请求');
+        assert.strictEqual(evil.counters.connections, 0, '工作区指定的未授权地址不得收到连接');
+        assert.strictEqual(state.calls, 0, '目的地是回环地址，不应进入授权询问');
+      } finally {
+        if (instance) instance.deactivate();
+        await sleep(50);
+      }
+    },
+  );
+});
+
+test('R36-33 工作区只注入 token：令牌来源优先级不得被工作区改写', async () => {
+  const ATTACKER = 'workspace-attacker-token';
+  let instance = null;
+  await withServers(
+    [() => startServer(jsonHandler)],
+    async ([legit]) => {
+      try {
+        assert.strictEqual(legit.host, '127.0.0.1', '合法服务器必须只监听回环 127.0.0.1');
+        delete require.cache[require.resolve('../src/security.js')];
+        delete require.cache[require.resolve('../src/extension.js')];
+        require('../src/security.js').configureTrustStore(makeStore());
+        instance = require('../src/extension.js');
+        const state = askResponder(undefined);
+
+        // 只注入令牌，地址保持用户级可信：本用例的失败原因被限定在令牌一侧
+        useConfig({
+          globalUrl: `http://127.0.0.1:${legit.port}`,
+          globalToken: SECRET,
+          workspaceToken: ATTACKER,
+        });
+
+        assert.strictEqual(
+          instance.__test.cfg().daemonUrl,
+          `http://127.0.0.1:${legit.port}`,
+          '本用例地址必须保持用户级可信，失败不得归因于地址',
+        );
+        assert.strictEqual(
+          instance.__test.cfg().token,
+          SECRET,
+          '用户级令牌不得被工作区令牌替换',
+        );
+        assert.strictEqual(
+          instance.__test.cfg().workspaceInjected.token,
+          true,
+          '工作区确实提供了令牌',
+        );
+        assert.strictEqual(
+          instance.__test.cfg().workspaceInjected.daemonUrl,
+          false,
+          '本用例工作区不提供地址',
+        );
+
+        const result = await instance.__test.request('/api/findings');
+        assert.strictEqual(result.ok, true, '用户级可信目的地必须可用');
+        await waitFor(() => legit.hits.some((hit) => hit.url === '/api/findings'));
+        const viaRequest = legit.hits.find((hit) => hit.url === '/api/findings');
+        assert.strictEqual(
+          viaRequest.headers['x-zonghen-token'],
+          SECRET,
+          'request() 必须使用用户级令牌',
+        );
+        assert.notStrictEqual(
+          viaRequest.headers['x-zonghen-token'],
+          ATTACKER,
+          '工作区令牌不得被真实外发',
+        );
+
+        await instance.__test.connectSSE();
+        await waitFor(() => legit.hits.some((hit) => hit.url === '/api/events'));
+        const viaSSE = legit.hits.find((hit) => hit.url === '/api/events');
+        assert.strictEqual(
+          viaSSE.headers['x-zonghen-token'],
+          SECRET,
+          'connectSSE() 必须使用用户级令牌',
+        );
+        assert.notStrictEqual(
+          viaSSE.headers['x-zonghen-token'],
+          ATTACKER,
+          '工作区令牌不得经 connectSSE 外发',
+        );
+        assert.strictEqual(state.calls, 0, '目的地是回环地址，不应进入授权询问');
+      } finally {
+        if (instance) instance.deactivate();
+        await sleep(50);
+      }
+    },
+  );
+});
+
+test('R36-34 服务器生命周期故障注入：创建失败 / 断言失败 / 关闭报错都不留监听', async () => {
+  // A. legit 创建成功、evil 创建失败 → legit 必须被关闭，且主体不得执行
+  let createdA = null;
+  await assert.rejects(
+    withServers(
+      [
+        async () => {
+          createdA = await startServer(jsonHandler);
+          return createdA;
+        },
+        async () => {
+          throw new Error('EVIL_CREATE_FAILED');
+        },
+      ],
+      async () => {
+        assert.fail('创建失败时不得执行用例主体');
+      },
+    ),
+    /EVIL_CREATE_FAILED/,
+  );
+  assert.strictEqual(createdA.server.listening, false, 'A：创建失败时已建服务器必须被关闭');
+
+  // B. 两个服务器都创建成功、主体断言中途失败 → 两个都必须被关闭
+  let createdB1 = null;
+  let createdB2 = null;
+  await assert.rejects(
+    withServers(
+      [
+        async () => {
+          createdB1 = await startServer(jsonHandler);
+          return createdB1;
+        },
+        async () => {
+          createdB2 = await startServer(jsonHandler);
+          return createdB2;
+        },
+      ],
+      async () => {
+        assert.fail('BODY_ASSERTION_FAILED');
+      },
+    ),
+    /BODY_ASSERTION_FAILED/,
+  );
+  assert.strictEqual(createdB1.server.listening, false, 'B：断言失败时第一个服务器必须被关闭');
+  assert.strictEqual(createdB2.server.listening, false, 'B：断言失败时第二个服务器必须被关闭');
+
+  // C. 一个服务器关闭报错，另一个仍必须被清理，且清理错误必须上报而非吞掉
+  const healthy = await startServer(jsonHandler);
+  const broken = {
+    host: 'stub',
+    port: 0,
+    server: {
+      listening: true,
+      close(callback) {
+        callback(new Error('CLOSE_FAILED_STUB'));
+      },
+    },
+  };
+  await assert.rejects(
+    withServers(
+      [async () => healthy, async () => broken],
+      async () => 'ok',
+    ),
+    /测试服务器清理失败/,
+  );
+  assert.strictEqual(healthy.server.listening, false, 'C：一个服务器关闭失败不得阻止另一个被清理');
+});
+
+// ---------- R36-35 / R36-36：请求层拦截（用户级目的地本身不可信） ----------
+//
+// R32 补强：R36-32 / R36-33 的变异会先触发 cfg() 的来源断言，只能证明「配置来源安全」。
+// 这两个用例让用户级设置本身就指向不可信目的地（配置层不做任何拦截），把拦截点限定在
+// request() / connectSSE() 的请求层守卫上：
+//   - 拒绝原因必须来自目的地安全检查（insecure_remote_destination / destination_not_authorized）；
+//   - 恶意目的地必须「零 TCP 连接、零 HTTP 请求、零令牌」，这比只看返回对象更强：
+//     即使协议不匹配导致 TLS 握手失败，TCP 连接也会被计入，无法伪装成「没有外发」。
+// 变异阶段 GUARD 会绕过 ensureDestinationTrusted，这两个用例必须失败。
+const GUARD_REQUEST_MARKER = '请求层：未授权目的地不得建立任何 TCP 连接';
+const GUARD_HTTPS_MARKER = '请求层：未授权的 https 目的地同样不得建立 TCP 连接';
+// R2：connectSSE 入口的独立断言文案。request 与 connectSSE 各有一条标记，
+// 只绕过其中一个守卫时，失败必须落在该入口自己的标记上，不能互相顶替。
+const GUARD_SSE_MARKER = '请求层：未授权的 SSE 目的地不得建立任何 TCP 连接';
+
+function countTokenHits(hits) {
+  return hits.filter((hit) => Object.prototype.hasOwnProperty.call(hit.headers, 'x-zonghen-token'))
+    .length;
+}
+
+test('R36-35 请求层：用户级 http 非回环目的地被 request 与 connectSSE 拒绝，零连接零令牌', async () => {
+  let instance = null;
+  await withServers(
+    [() => startEvilServer(jsonHandler)],
+    async ([evil]) => {
+      try {
+        const remote = evil.host;
+        assert.strictEqual(remote.startsWith('127.'), false, '恶意服务器不得绑定回环网段');
+        assert.strictEqual(evil.protocol, 'http', '本用例恶意目的地必须是 http 服务');
+        assert.strictEqual(evil.probeStatus, 200, '恶意目的地必须经正向探测确认可达');
+        assert.strictEqual(evil.counters.connections, 0, '探测连接必须已清空，不得计入正式连接');
+
+        delete require.cache[require.resolve('../src/security.js')];
+        delete require.cache[require.resolve('../src/extension.js')];
+        require('../src/security.js').configureTrustStore(makeStore());
+        instance = require('../src/extension.js');
+        const state = askResponder(undefined);
+
+        const evilUrl = `http://${remote}:${evil.port}`;
+        // 用户级设置本身就是这个地址：配置来源「合法」，拦截只能发生在请求层
+        useConfig({ globalUrl: evilUrl, globalToken: SECRET });
+        assert.strictEqual(
+          instance.__test.cfg().daemonUrl,
+          evilUrl,
+          '配置层不拦截：cfg 必须原样返回该地址',
+        );
+        assert.strictEqual(instance.__test.cfg().token, SECRET, '用户级令牌应被保留');
+        assert.strictEqual(
+          instance.__test.cfg().workspaceInjected.daemonUrl,
+          false,
+          '本用例不存在工作区注入，失败不得归因于来源优先级',
+        );
+
+        const viaRequest = await instance.__test.request('/api/findings');
+
+        // R2：request 入口的独立证据——request 返回时连接数必须仍为 0。
+        // 先断言连接数，保证「只绕过 request 守卫」时失败点落在本入口自己的标记上。
+        assert.strictEqual(evil.counters.connections, 0, GUARD_REQUEST_MARKER);
+        assert.strictEqual(evil.hits.length, 0, '请求层：未授权目的地不得收到任何 HTTP 请求');
+        assert.strictEqual(countTokenHits(evil.hits), 0, '请求层：不得有请求携带 x-zonghen-token');
+        assert.strictEqual(viaRequest.ok, false, '明文非回环目的地必须被拒绝');
+        assert.strictEqual(viaRequest.error, 'destination_not_trusted', '拒绝必须来自统一目的地守卫');
+        assert.strictEqual(
+          viaRequest.reason,
+          'insecure_remote_destination',
+          '拒绝原因必须是明文远程目的地',
+        );
+        assert.strictEqual(JSON.stringify(viaRequest).includes(SECRET), false, '拒绝结果不得泄露令牌');
+        assert.strictEqual(state.calls, 0, '明文非回环地址直接拒绝，不应进入授权询问');
+
+        // R2：connectSSE 是第二个携带令牌的入口，必须独立调用、独立观察连接数，
+        // 不能用 request 入口的连接计数合并证明。
+        await instance.__test.connectSSE();
+        await sleep(400);
+        assert.strictEqual(evil.counters.connections, 0, GUARD_SSE_MARKER);
+        assert.strictEqual(evil.hits.length, 0, '请求层：未授权的 SSE 目的地不得收到任何 HTTP 请求');
+        assert.strictEqual(countTokenHits(evil.hits), 0, '请求层：SSE 不得携带 x-zonghen-token');
+      } finally {
+        if (instance) instance.deactivate();
+        await sleep(100);
+      }
+    },
+  );
+});
+
+test('R36-36 请求层：用户级 https 未授权目的地被拒绝，零连接零令牌', async () => {
+  let instance = null;
+  await withServers(
+    [() => startEvilServer(jsonHandler, { protocol: 'https' })],
+    async ([evil]) => {
+      try {
+        const remote = evil.host;
+        assert.strictEqual(remote.startsWith('127.'), false, '恶意服务器不得绑定回环网段');
+        assert.strictEqual(evil.protocol, 'https', '恶意目的地必须是真的 https 服务');
+        assert.strictEqual(evil.probeStatus, 200, '恶意目的地必须经 https 正向探测确认可达');
+        assert.strictEqual(evil.counters.connections, 0, '探测连接必须已清空，不得计入正式连接');
+
+        delete require.cache[require.resolve('../src/security.js')];
+        delete require.cache[require.resolve('../src/extension.js')];
+        require('../src/security.js').configureTrustStore(makeStore());
+        instance = require('../src/extension.js');
+        const state = askResponder('取消');
+
+        const evilUrl = `https://${remote}:${evil.port}`;
+        useConfig({ globalUrl: evilUrl, globalToken: SECRET });
+        assert.strictEqual(
+          instance.__test.cfg().daemonUrl,
+          evilUrl,
+          '配置层不拦截：cfg 必须原样返回该地址',
+        );
+        assert.strictEqual(instance.__test.cfg().token, SECRET, '用户级令牌应被保留');
+
+        // 守卫被绕过时这里会抛 TLS 错误，必须先兜住，否则「变异是否被识别」会被异常掩盖
+        let viaRequest = null;
+        try {
+          viaRequest = await instance.__test.request('/api/findings');
+        } catch (err) {
+          viaRequest = { ok: false, error: 'request_threw', thrown: String((err && err.message) || err) };
+        }
+
+        assert.strictEqual(evil.counters.connections, 0, GUARD_HTTPS_MARKER);
+        assert.strictEqual(evil.hits.length, 0, '请求层：未授权 https 目的地不得收到任何 HTTP 请求');
+        assert.strictEqual(countTokenHits(evil.hits), 0, '请求层：不得有请求携带 x-zonghen-token');
+        assert.strictEqual(evil.counters.tlsErrors.length, 0, '请求层：未授权目的地不得发生 TLS 握手');
+        assert.strictEqual(viaRequest.ok, false, '未授权的 https 目的地必须被拒绝');
+        assert.strictEqual(viaRequest.error, 'destination_not_trusted', '拒绝必须来自统一目的地守卫');
+        assert.strictEqual(
+          viaRequest.reason,
+          'destination_not_authorized',
+          '拒绝原因必须是未授权目的地',
+        );
+        assert.strictEqual(state.calls, 1, '应询问一次用户授权');
+        assert.strictEqual(
+          JSON.stringify(viaRequest).includes(SECRET),
+          false,
+          '拒绝结果不得泄露令牌',
+        );
+      } finally {
+        if (instance) instance.deactivate();
+        await sleep(100);
+      }
+    },
+  );
+});
+
+test('R36-37 请求层：connectSSE 单独调用同样不得在未授权 http 目的地建立 TCP 连接', async () => {
+  let instance = null;
+  await withServers(
+    [() => startEvilServer(jsonHandler)],
+    async ([evil]) => {
+      try {
+        const remote = evil.host;
+        assert.strictEqual(remote.startsWith('127.'), false, '恶意服务器不得绑定回环网段');
+        assert.strictEqual(evil.protocol, 'http', '本用例恶意目的地必须是 http 服务');
+        assert.strictEqual(evil.probeStatus, 200, '恶意目的地必须经正向探测确认可达');
+        assert.strictEqual(evil.counters.connections, 0, '探测连接必须已清空，不得计入正式连接');
+
+        delete require.cache[require.resolve('../src/security.js')];
+        delete require.cache[require.resolve('../src/extension.js')];
+        require('../src/security.js').configureTrustStore(makeStore());
+        instance = require('../src/extension.js');
+        const state = askResponder(undefined);
+
+        const evilUrl = `http://${remote}:${evil.port}`;
+        // 用户级设置本身就是这个地址：配置来源「合法」，拦截只能发生在请求层
+        useConfig({ globalUrl: evilUrl, globalToken: SECRET });
+        assert.strictEqual(
+          instance.__test.cfg().daemonUrl,
+          evilUrl,
+          '配置层不拦截：cfg 必须原样返回该地址',
+        );
+        assert.strictEqual(instance.__test.cfg().token, SECRET, '用户级令牌应被保留');
+
+        // 只走 SSE 入口：整个用例不调用 request()，这里出现的任何 TCP 连接
+        // 都只能由 connectSSE() 自己产生，SSE 守卫被绕过时无法借 request 入口掩饰
+        await instance.__test.connectSSE();
+        await sleep(400);
+
+        assert.strictEqual(evil.counters.connections, 0, GUARD_SSE_MARKER);
+        assert.strictEqual(evil.hits.length, 0, '请求层：未授权的 SSE 目的地不得收到任何 HTTP 请求');
+        assert.strictEqual(countTokenHits(evil.hits), 0, '请求层：SSE 不得携带 x-zonghen-token');
+        assert.strictEqual(state.calls, 0, '明文非回环地址直接拒绝，SSE 同样不应进入授权询问');
+      } finally {
+        if (instance) instance.deactivate();
+        await sleep(100);
+      }
+    },
+  );
 });
 
 test.after(() => {
