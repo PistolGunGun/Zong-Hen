@@ -4,6 +4,7 @@ const https = require('node:https');
 const { execFile } = require('node:child_process');
 const path = require('node:path');
 const fs = require('node:fs');
+const security = require('./security.js');
 
 const SEVERITY_RANK = { blocker: 0, major: 1, minor: 2, nit: 3 };
 
@@ -16,25 +17,41 @@ let disposed = false;
 
 function cfg() {
   const c = vscode.workspace.getConfiguration('zonghen');
+  // R36-A：daemonUrl 与 token 只认用户级设置与默认值，工作区级注入在运行时被忽略。
+  // package.json 里的 scope=machine 是第二道保险，真正的边界在这里。
+  const connection = security.readConnectionSettings(c);
   return {
-    daemonUrl: String(c.get('daemonUrl') || 'http://127.0.0.1:43117').replace(/\/$/, ''),
-    token: String(c.get('token') || ''),
+    daemonUrl: connection.daemonUrl,
+    token: connection.token,
+    workspaceInjected: connection.workspaceInjected,
     reviewOnSave: Boolean(c.get('reviewOnSave')),
     minSeverity: String(c.get('minDiagnosticSeverity') || 'minor'),
     diffContext: Number(c.get('gitDiffContext') || 3),
   };
 }
 
-function request(pathname, { method = 'GET', body } = {}) {
+async function request(pathname, { method = 'GET', body } = {}) {
   const { daemonUrl, token } = cfg();
-  const url = new URL(daemonUrl + pathname);
-  const lib = url.protocol === 'https:' ? https : http;
+  const target = `${daemonUrl}${pathname}`;
+  // R36-B：所有携带令牌的请求都必须先过统一的目的地信任边界
+  const trust = await security.ensureDestinationTrusted(target);
+  if (!trust.ok) {
+    return {
+      ok: false,
+      error: 'destination_not_trusted',
+      reason: trust.reason,
+      destination: security.describeDestination(trust.destination),
+    };
+  }
+  const dest = trust.destination;
+  const url = new URL(target);
+  const lib = dest.scheme === 'https:' ? https : http;
   return new Promise((resolve, reject) => {
     const payload = body ? JSON.stringify(body) : undefined;
     const req = lib.request(
       {
-        hostname: url.hostname,
-        port: url.port,
+        hostname: dest.hostname,
+        port: dest.port,
         path: url.pathname + url.search,
         method,
         headers: {
@@ -45,6 +62,12 @@ function request(pathname, { method = 'GET', body } = {}) {
         timeout: 120000,
       },
       (res) => {
+        // R36-D：不跟随重定向，也不把令牌转发到新目的地
+        if (res.statusCode >= 300 && res.statusCode < 400) {
+          res.resume();
+          resolve({ ok: false, error: 'redirect_rejected', status: res.statusCode });
+          return;
+        }
         let raw = '';
         res.on('data', (d) => (raw += d.toString('utf8')));
         res.on('end', () => {
@@ -57,7 +80,7 @@ function request(pathname, { method = 'GET', body } = {}) {
       },
     );
     req.on('timeout', () => req.destroy(new Error('timeout')));
-    req.on('error', reject);
+    req.on('error', (err) => reject(new Error(security.sanitizeError(err))));
     if (payload) req.write(payload);
     req.end();
   });
@@ -143,15 +166,27 @@ function applyFindings(findings) {
   statusBar.tooltip = '点击查看未处理问题';
 }
 
-function connectSSE() {
+async function connectSSE() {
   if (disposed) return;
   const { daemonUrl, token } = cfg();
-  const url = new URL(`${daemonUrl}/api/events`);
-  const lib = url.protocol === 'https:' ? https : http;
+  const target = `${daemonUrl}/api/events`;
+  // R36-B：SSE 是第二个携带令牌的入口，同样必须先过目的地信任边界
+  const trust = await security.ensureDestinationTrusted(target);
+  if (disposed) return;
+  if (!trust.ok) {
+    if (statusBar) {
+      statusBar.text = '$(shield) 外部助手: 地址未授权';
+      statusBar.tooltip = `未授权向 ${security.describeDestination(trust.destination)} 发送鉴权令牌`;
+    }
+    return;
+  }
+  const dest = trust.destination;
+  const url = new URL(target);
+  const lib = dest.scheme === 'https:' ? https : http;
   sseRequest = lib.request(
     {
-      hostname: url.hostname,
-      port: url.port,
+      hostname: dest.hostname,
+      port: dest.port,
       path: url.pathname,
       method: 'GET',
       headers: token ? { 'x-zonghen-token': token } : {},
@@ -253,6 +288,8 @@ function activate(context) {
   statusBar.text = '$(sync~spin) 外部助手: 连接中';
   statusBar.show();
 
+  // R36-C：信任记录存用户级 globalState，与工作区内容隔离
+  security.configureTrustStore(context.globalState);
   context.subscriptions.push(
     output,
     diagnosticCollection,
@@ -362,6 +399,11 @@ function activate(context) {
     }),
   );
 
+  const injected = cfg().workspaceInjected;
+  if (injected.daemonUrl || injected.token) {
+    // 只报告「存在工作区级配置」这一事实，不输出任何地址细节与令牌
+    output.appendLine('[安全] 已忽略工作区级 zonghen.daemonUrl / zonghen.token 配置，请改用用户级设置。');
+  }
   connectSSE();
   refreshDiagnostics().catch(() => undefined);
 
@@ -385,4 +427,4 @@ function deactivate() {
   diagnosticCollection?.dispose();
 }
 
-module.exports = { activate, deactivate };
+module.exports = { activate, deactivate, __test: { request, connectSSE, cfg } };

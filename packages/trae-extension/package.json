@@ -40,12 +40,14 @@
         "zonghen.daemonUrl": {
           "type": "string",
           "default": "http://127.0.0.1:43117",
-          "description": "本地审查服务地址"
+          "scope": "machine",
+          "description": "审查服务地址（machine 作用域：只认用户级设置，工作区配置不生效；非本机地址需在使用时确认信任）"
         },
         "zonghen.token": {
           "type": "string",
           "default": "",
-          "description": "服务鉴权令牌，与服务端 ZONGHEN_TOKEN 一致；留空表示不鉴权"
+          "scope": "machine",
+          "description": "服务鉴权令牌，与服务端 ZONGHEN_TOKEN 一致；留空表示不鉴权（machine 作用域：工作区配置不能提供或替换该令牌）"
         },
         "zonghen.reviewOnSave": {
           "type": "boolean",
